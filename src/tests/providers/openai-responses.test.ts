@@ -177,12 +177,65 @@ describe('ResponsesClient', () => {
             expect(cap.body['max_output_tokens']).toBeUndefined();
         });
 
-        test('conversationId drives the prompt-cache headers', async () => {
+        test('conversationId drives the prompt-cache headers and prompt_cache_key on OpenAI/Codex hosts', async () => {
             const cap = mockSSE(TEXT_STREAM);
             await createClient({ conversationId: 'conv_42' }).chat([{ role: 'user', content: 'hi' }]);
 
             expect(cap.headers['session_id']).toBe('conv_42');
             expect(cap.headers['conversation_id']).toBe('conv_42');
+            expect(cap.body['prompt_cache_key']).toBe('conv_42');
+
+            const publicCap = mockSSE(TEXT_STREAM);
+            await createClient({ url: 'https://api.openai.com/v1' }).chat(
+                [{ role: 'user', content: 'hi' }],
+                { conversationId: 'conv_public_99' },
+            );
+            expect(publicCap.headers['session_id']).toBe('conv_public_99');
+            expect(publicCap.headers['conversation_id']).toBe('conv_public_99');
+            expect(publicCap.body['prompt_cache_key']).toBe('conv_public_99');
+
+            const streamCap = mockSSE(TEXT_STREAM);
+            await drain(
+                createClient({ url: 'https://api.openai.com/v1' }).chatStream(
+                    [{ role: 'user', content: 'hi' }],
+                    { conversationId: 'conv_stream_7' },
+                ),
+            );
+            expect(streamCap.headers['session_id']).toBe('conv_stream_7');
+            expect(streamCap.headers['conversation_id']).toBe('conv_stream_7');
+            expect(streamCap.body['prompt_cache_key']).toBe('conv_stream_7');
+        });
+
+        test('omits prompt_cache_key on non-OpenAI Responses hosts and when conversationId is empty or unset', async () => {
+            for (const url of [
+                'https://openrouter.ai/api/v1',
+                'http://localhost:8000/v1',
+                'https://chatgpt.com.example/backend-api/codex',
+            ]) {
+                const cap = mockSSE(TEXT_STREAM);
+                await createClient({ url }).chat([{ role: 'user', content: 'hi' }], { conversationId: 'conv_3p' });
+                expect(cap.body['prompt_cache_key']).toBeUndefined();
+                expect(Object.prototype.hasOwnProperty.call(cap.body, 'prompt_cache_key')).toBe(false);
+            }
+
+            for (const conversationId of [undefined, '', '   ']) {
+                const cap = mockSSE(TEXT_STREAM);
+                await createClient({ url: 'https://api.openai.com/v1', conversationId: 'boot-default' }).chat(
+                    [{ role: 'user', content: 'hi' }],
+                    conversationId === undefined ? undefined : { conversationId },
+                );
+                if (conversationId === undefined) {
+                    expect(cap.body['prompt_cache_key']).toBe('boot-default');
+                } else {
+                    expect(cap.body['prompt_cache_key']).toBeUndefined();
+                    expect(cap.headers['session_id']).toBeUndefined();
+                    expect(cap.headers['conversation_id']).toBeUndefined();
+                }
+            }
+
+            const unsetCap = mockSSE(TEXT_STREAM);
+            await createClient({ url: 'https://api.openai.com/v1' }).chat([{ role: 'user', content: 'hi' }]);
+            expect(unsetCap.body['prompt_cache_key']).toBeUndefined();
         });
 
         test('per-call conversation routing is isolated across concurrent chats', async () => {

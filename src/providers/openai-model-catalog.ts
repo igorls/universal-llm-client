@@ -28,6 +28,14 @@ export function isPublicOpenAI(baseUrl: string): boolean {
     }
 }
 
+export function isChatGPTCodex(baseUrl: string): boolean {
+    try {
+        return new URL(baseUrl).origin === 'https://chatgpt.com';
+    } catch {
+        return false;
+    }
+}
+
 export function isGPT62ReasoningModel(model: string): boolean {
     return model === 'gpt-6.2-astra' || model === 'gpt-6.2-sol';
 }

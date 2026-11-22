@@ -30,7 +30,7 @@ import { httpStream, parseSSE } from '../http.js';
 import { LLMHttpError, LLMProviderError } from '../errors.js';
 import { OPENAI_SERVICE_TIERS } from '../interfaces.js';
 import { ResponsesWebSocketTransport, type ResponsesWebSocketFactory } from './responses-websocket.js';
-import { isGPT62ReasoningModel, isPublicOpenAI, publishedOpenAIModelInfo } from './openai-model-catalog.js';
+import { isChatGPTCodex, isGPT62ReasoningModel, isPublicOpenAI, publishedOpenAIModelInfo } from './openai-model-catalog.js';
 import { resolveThinking } from '../thinking.js';
 import { getJsonSchemaFromConfig } from '../structured-output.js';
 import type {
@@ -204,7 +204,7 @@ export class ResponsesClient extends BaseLLMClient {
         if (this.responsesOptions.originator) headers['originator'] = this.responsesOptions.originator;
         // Prompt caching is keyed off these; omitting them costs cache hits, not correctness.
         const conversationId = callConversationId ?? this.responsesOptions.conversationId;
-        if (conversationId) {
+        if (typeof conversationId === 'string' && conversationId.trim().length > 0) {
             headers['session_id'] = conversationId;
             headers['conversation_id'] = conversationId;
         }
@@ -386,6 +386,15 @@ export class ResponsesClient extends BaseLLMClient {
         };
 
         if (instructions) body['instructions'] = instructions;
+        const conversationId = options?.conversationId ?? this.responsesOptions.conversationId;
+        if (
+            typeof conversationId === 'string'
+            && conversationId.trim().length > 0
+            && (isPublicOpenAI(this.responsesOptions.url) || isChatGPTCodex(this.responsesOptions.url))
+            && body['prompt_cache_key'] === undefined
+        ) {
+            body['prompt_cache_key'] = conversationId;
+        }
         if (isPublicOpenAI(this.responsesOptions.url)) {
             if (options?.maxTokens !== undefined) body['max_output_tokens'] = options.maxTokens;
             if (!this.options.omitResponseFormat) {

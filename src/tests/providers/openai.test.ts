@@ -2415,3 +2415,110 @@ describe('recoverLooseToolArguments', () => {
         expect(recoverLooseToolArguments('   ')).toBe('{}');
     });
 });
+
+// ============================================================================
+// prompt_cache_key gating on public OpenAI vs third-party OpenAI-compat hosts
+// ============================================================================
+
+describe('OpenAICompatibleClient prompt_cache_key', () => {
+    let originalFetch: typeof globalThis.fetch;
+
+    beforeEach(() => {
+        originalFetch = globalThis.fetch;
+    });
+
+    afterEach(() => {
+        globalThis.fetch = originalFetch;
+    });
+
+    function captureOpenAIBodies() {
+        const bodies: Array<Record<string, unknown>> = [];
+        globalThis.fetch = mock(async (_input: string | URL | Request, init?: RequestInit) => {
+            const body = init?.body ? (JSON.parse(String(init.body)) as Record<string, unknown>) : undefined;
+            if (body) bodies.push(body);
+            if (body?.['stream']) {
+                const sse = [
+                    'data: {"choices":[{"delta":{"content":"ok"},"finish_reason":"stop"}]}\n\n',
+                    'data: [DONE]\n\n',
+                ].join('');
+                return new Response(sse, { status: 200, headers: { 'Content-Type': 'text/event-stream' } });
+            }
+            return new Response(JSON.stringify(OPENAI_RESPONSE), {
+                status: 200,
+                headers: { 'Content-Type': 'application/json' },
+            });
+        }) as typeof fetch;
+        return bodies;
+    }
+
+    async function drainStream(gen: AsyncGenerator<DecodedEvent, unknown, unknown>): Promise<void> {
+        let step = await gen.next();
+        while (!step.done) step = await gen.next();
+    }
+
+    test('emits prompt_cache_key on api.openai.com for both chat() and chatStream()', async () => {
+        const bodies = captureOpenAIBodies();
+        const client = createClient({ url: 'https://api.openai.com/v1', model: 'gpt-4o' });
+
+        await client.chat([{ role: 'user', content: 'hi' }], { conversationId: 'sess-openai-1' });
+        await drainStream(client.chatStream([{ role: 'user', content: 'hi' }], { conversationId: 'sess-openai-2' }));
+
+        expect(bodies[0]!['prompt_cache_key']).toBe('sess-openai-1');
+        expect(bodies[1]!['prompt_cache_key']).toBe('sess-openai-2');
+    });
+
+    test('omits prompt_cache_key on non-OpenAI third-party hosts', async () => {
+        const bodies = captureOpenAIBodies();
+        for (const url of [
+            'http://localhost:11434/v1',
+            'http://localhost:8000/v1',
+            'https://api.deepseek.com/v1',
+            'https://api.cerebras.ai',
+            'https://api.openai.com.example/v1',
+        ]) {
+            const client = createClient({ url, model: 'llama-3.3-70b' });
+            await client.chat([{ role: 'user', content: 'hi' }], { conversationId: 'sess-third-party' });
+            await drainStream(client.chatStream([{ role: 'user', content: 'hi' }], { conversationId: 'sess-third-party' }));
+        }
+
+        expect(bodies).toHaveLength(10);
+        for (const body of bodies) {
+            expect(body['prompt_cache_key']).toBeUndefined();
+            expect(Object.prototype.hasOwnProperty.call(body, 'prompt_cache_key')).toBe(false);
+        }
+    });
+
+    test('omits prompt_cache_key on api.openai.com when conversationId is unset or empty', async () => {
+        const bodies = captureOpenAIBodies();
+        const client = createClient({ url: 'https://api.openai.com/v1', model: 'gpt-4o' });
+
+        await client.chat([{ role: 'user', content: 'hi' }]);
+        await client.chat([{ role: 'user', content: 'hi' }], { conversationId: '' });
+        await client.chat([{ role: 'user', content: 'hi' }], { conversationId: '   ' });
+        await drainStream(client.chatStream([{ role: 'user', content: 'hi' }], { conversationId: '' }));
+
+        expect(bodies).toHaveLength(4);
+        for (const body of bodies) {
+            expect(body['prompt_cache_key']).toBeUndefined();
+            expect(Object.prototype.hasOwnProperty.call(body, 'prompt_cache_key')).toBe(false);
+        }
+    });
+
+    test('preserves caller-supplied prompt_cache_key from parameters or defaultParameters', async () => {
+        const bodies = captureOpenAIBodies();
+        const client = createClient({
+            url: 'https://api.openai.com/v1',
+            model: 'gpt-4o',
+            defaultParameters: { prompt_cache_key: 'default-key' },
+        });
+
+        await client.chat([{ role: 'user', content: 'hi' }], { conversationId: 'sess-ignored' });
+        await client.chat([{ role: 'user', content: 'hi' }], {
+            conversationId: 'sess-ignored',
+            parameters: { prompt_cache_key: 'explicit-call-key' },
+        });
+
+        expect(bodies[0]!['prompt_cache_key']).toBe('default-key');
+        expect(bodies[1]!['prompt_cache_key']).toBe('explicit-call-key');
+    });
+});

@@ -2092,6 +2092,14 @@ export class OpenAICompatibleClient extends BaseLLMClient {
             ...options?.parameters,
         };
         if (options?.temperature !== undefined) params['temperature'] = options.temperature;
+        if (
+            typeof options?.conversationId === 'string'
+            && options.conversationId.trim().length > 0
+            && isPublicOpenAI(this.options.url)
+            && params['prompt_cache_key'] === undefined
+        ) {
+            params['prompt_cache_key'] = options.conversationId;
+        }
         applyMaxTokensParam(params, normalizeServingParameters(params, options), this.options.url);
         if (this.options.omitResponseFormat) delete params['response_format'];
 
