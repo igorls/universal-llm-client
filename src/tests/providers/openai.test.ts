@@ -12,6 +12,7 @@ import { describe, test, expect, mock, beforeEach, afterEach } from 'bun:test';
 import { z } from 'zod';
 import {
     OpenAICompatibleClient,
+    openAIOutputTokenParam,
     sanitizeToolCallName,
     recoverLooseToolArguments,
     toOpenAIWireContent,
@@ -655,9 +656,21 @@ describe('OpenAICompatibleClient Structured Output', () => {
             expect(getBody()!['temperature']).toBeUndefined();
         });
 
-        test('keeps max_tokens + temperature for a NON-reasoning model on strict host', async () => {
+        test('uses max_completion_tokens while preserving temperature for a NON-reasoning model on api.openai.com', async () => {
             const getBody = mockFetchAndCapture();
             const client = createClient({ model: 'gpt-4o' });
+
+            await client.chat([{ role: 'user', content: 'hi' }], { maxTokens: 1234, temperature: 0.7 });
+
+            const body = getBody()!;
+            expect(body['max_completion_tokens']).toBe(1234);
+            expect(body['max_tokens']).toBeUndefined();
+            expect(body['temperature']).toBe(0.7);
+        });
+
+        test('keeps max_tokens + temperature for a NON-reasoning model on a third-party strict host', async () => {
+            const getBody = mockFetchAndCapture();
+            const client = createClient({ model: 'deepseek-chat', url: 'https://api.deepseek.com/v1' });
 
             await client.chat([{ role: 'user', content: 'hi' }], { maxTokens: 1234, temperature: 0.7 });
 
@@ -2520,5 +2533,245 @@ describe('OpenAICompatibleClient prompt_cache_key', () => {
 
         expect(bodies[0]!['prompt_cache_key']).toBe('default-key');
         expect(bodies[1]!['prompt_cache_key']).toBe('explicit-call-key');
+    });
+});
+
+// ============================================================================
+// Output-token parameter selection (max_completion_tokens vs max_tokens)
+// ============================================================================
+
+describe('OpenAICompatibleClient output token parameter', () => {
+    let originalFetch: typeof globalThis.fetch;
+
+    beforeEach(() => {
+        originalFetch = globalThis.fetch;
+    });
+
+    afterEach(() => {
+        globalThis.fetch = originalFetch;
+    });
+
+    function captureRequests(modelsData: Array<Record<string, unknown>> = []) {
+        const calls: Array<{ url: string; body?: Record<string, unknown> }> = [];
+        globalThis.fetch = mock(async (input: string | URL | Request, init?: RequestInit) => {
+            const url = String(input instanceof Request ? input.url : input);
+            if (url.endsWith('/models')) {
+                calls.push({ url });
+                return new Response(JSON.stringify({ object: 'list', data: modelsData }), {
+                    status: 200,
+                    headers: { 'Content-Type': 'application/json' },
+                });
+            }
+            const body = init?.body ? (JSON.parse(String(init.body)) as Record<string, unknown>) : undefined;
+            calls.push({ url, body });
+            if (url.endsWith('/responses')) {
+                const event = {
+                    type: 'response.completed',
+                    response: { output: [{ type: 'message', content: [{ type: 'output_text', text: 'ok' }] }] },
+                };
+                return new Response(`event: response.completed\ndata: ${JSON.stringify(event)}\n\n`, {
+                    status: 200,
+                    headers: { 'Content-Type': 'text/event-stream' },
+                });
+            }
+            if (body?.['stream']) {
+                const sse = [
+                    'data: {"choices":[{"delta":{"content":"ok"},"finish_reason":"stop"}]}\n\n',
+                    'data: [DONE]\n\n',
+                ].join('');
+                return new Response(sse, { status: 200, headers: { 'Content-Type': 'text/event-stream' } });
+            }
+            return new Response(JSON.stringify(OPENAI_RESPONSE), {
+                status: 200,
+                headers: { 'Content-Type': 'application/json' },
+            });
+        }) as typeof fetch;
+        return calls;
+    }
+
+    async function drainStream(gen: AsyncGenerator<DecodedEvent, unknown, unknown>): Promise<void> {
+        let step = await gen.next();
+        while (!step.done) step = await gen.next();
+    }
+
+    const sampleTool: LLMToolDefinition = {
+        type: 'function',
+        function: {
+            name: 'lookup',
+            description: 'Look something up',
+            parameters: { type: 'object', properties: { q: { type: 'string' } }, required: ['q'] },
+        },
+    };
+
+    test('openAIOutputTokenParam resolves by endpoint protocol, then strict-host catalog/reasoning, then max_tokens', () => {
+        // 1. Public OpenAI uses max_completion_tokens for current, older, legacy, and unknown models.
+        for (const model of ['gpt-6-luna', 'gpt-6.1-terra', 'gpt-6.2-sol', 'gpt-4o', 'o1', 'o3-mini', 'gpt-5', 'gpt-7-future', 'unknown-openai-model']) {
+            expect(openAIOutputTokenParam('https://api.openai.com/v1', model)).toBe('max_completion_tokens');
+        }
+        // Cerebras also uses max_completion_tokens endpoint-wide.
+        expect(openAIOutputTokenParam('https://api.cerebras.ai/v1', 'unknown-cerebras-model')).toBe('max_completion_tokens');
+
+        // 2. Other strict hosted gateways use max_completion_tokens for known OpenAI reasoning & catalog models,
+        //    and keep max_tokens for third-party or unknown models.
+        for (const model of ['o1', 'o3-mini', 'gpt-5', 'gpt-6-luna', 'gpt-6-luna:medium', 'gpt-6.2-sol']) {
+            expect(openAIOutputTokenParam('https://openrouter.ai/api/v1', model)).toBe('max_completion_tokens');
+        }
+        expect(openAIOutputTokenParam('https://openrouter.ai/api/v1', 'unknown-vendor-model')).toBe('max_tokens');
+        expect(openAIOutputTokenParam('https://api.deepseek.com/v1', 'deepseek-chat')).toBe('max_tokens');
+
+        // 3. Self-hosted / custom hosts and spoofed hostnames keep max_tokens by default.
+        expect(openAIOutputTokenParam('http://localhost:8000/v1', 'my-local-llama')).toBe('max_tokens');
+        expect(openAIOutputTokenParam('http://localhost:8000/v1', 'gpt-6-luna')).toBe('max_tokens');
+        expect(openAIOutputTokenParam('https://api.openai.com.example/v1', 'unknown-model')).toBe('max_tokens');
+        expect(openAIOutputTokenParam(undefined, 'gpt-6-luna')).toBe('max_tokens');
+    });
+
+    test('current public OpenAI Chat Completions models (gpt-6-luna, gpt-6.1-terra) send max_completion_tokens without stripping temperature', async () => {
+        for (const model of ['gpt-6-luna', 'gpt-6.1-terra']) {
+            const calls = captureRequests();
+            const client = createClient({ model, url: 'https://api.openai.com/v1' });
+
+            await client.chat([{ role: 'user', content: 'hi' }], { maxTokens: 512, temperature: 0.7, tools: [sampleTool] });
+            await drainStream(client.chatStream([{ role: 'user', content: 'hi' }], { maxTokens: 256, temperature: 0.4 }));
+
+            expect(calls).toHaveLength(2);
+            expect(calls[0]!.url).toBe('https://api.openai.com/v1/chat/completions');
+            expect(calls[0]!.body!['max_completion_tokens']).toBe(512);
+            expect(calls[0]!.body!['max_tokens']).toBeUndefined();
+            expect(calls[0]!.body!['temperature']).toBe(0.7);
+            expect(calls[0]!.body!['reasoning_effort']).toBeUndefined();
+
+            expect(calls[1]!.url).toBe('https://api.openai.com/v1/chat/completions');
+            expect(calls[1]!.body!['max_completion_tokens']).toBe(256);
+            expect(calls[1]!.body!['max_tokens']).toBeUndefined();
+            expect(calls[1]!.body!['temperature']).toBe(0.4);
+        }
+    });
+
+    test('promotes legacy parameters.max_tokens and defaultParameters.max_tokens to max_completion_tokens on api.openai.com', async () => {
+        const calls = captureRequests();
+        const client = createClient({
+            model: 'gpt-6-luna',
+            url: 'https://api.openai.com/v1',
+            defaultParameters: { max_tokens: 768 },
+        });
+
+        await client.chat([{ role: 'user', content: 'hi' }]);
+        await client.chat([{ role: 'user', content: 'hi' }], { parameters: { max_tokens: 300 } });
+        await client.chat([{ role: 'user', content: 'hi' }], {
+            parameters: { max_tokens: 300, max_completion_tokens: 150 },
+        });
+
+        expect(calls[0]!.body!['max_completion_tokens']).toBe(768);
+        expect(calls[0]!.body!['max_tokens']).toBeUndefined();
+        expect(calls[1]!.body!['max_completion_tokens']).toBe(300);
+        expect(calls[1]!.body!['max_tokens']).toBeUndefined();
+        expect(calls[2]!.body!['max_completion_tokens']).toBe(150);
+        expect(calls[2]!.body!['max_tokens']).toBeUndefined();
+    });
+
+    test('applyDefaultOutputBound emits max_completion_tokens (not max_tokens) on api.openai.com for gpt-6-luna', async () => {
+        const calls = captureRequests([{ id: 'gpt-6-luna', max_model_len: 32_768 }]);
+        const client = createClient({ model: 'gpt-6-luna', url: 'https://api.openai.com/v1' });
+
+        await client.chat([{ role: 'user', content: 'hi' }]);
+
+        const chatCall = calls.find((c) => c.url.endsWith('/chat/completions'));
+        expect(chatCall).toBeDefined();
+        expect(typeof chatCall!.body!['max_completion_tokens']).toBe('number');
+        expect(chatCall!.body!['max_tokens']).toBeUndefined();
+    });
+
+    test('gpt-6.2-sol uses max_output_tokens via /v1/responses on api.openai.com and max_completion_tokens on strict Chat Completions gateways', async () => {
+        const publicCalls = captureRequests();
+        const publicClient = createClient({ model: 'gpt-6.2-sol', url: 'https://api.openai.com/v1', apiKey: 'fixture' });
+        await publicClient.chat([{ role: 'user', content: 'hi' }], { maxTokens: 512 });
+
+        expect(publicCalls).toHaveLength(1);
+        expect(publicCalls[0]!.url).toBe('https://api.openai.com/v1/responses');
+        expect(publicCalls[0]!.body!['max_output_tokens']).toBe(512);
+        expect(publicCalls[0]!.body!['max_tokens']).toBeUndefined();
+        expect(publicCalls[0]!.body!['max_completion_tokens']).toBeUndefined();
+
+        const gatewayCalls = captureRequests();
+        const gatewayClient = createClient({ model: 'gpt-6.2-sol', url: 'https://openrouter.ai/api/v1' });
+        await gatewayClient.chat([{ role: 'user', content: 'hi' }], { maxTokens: 512 });
+
+        expect(gatewayCalls).toHaveLength(1);
+        expect(gatewayCalls[0]!.url).toBe('https://openrouter.ai/api/v1/chat/completions');
+        expect(gatewayCalls[0]!.body!['max_completion_tokens']).toBe(512);
+        expect(gatewayCalls[0]!.body!['max_tokens']).toBeUndefined();
+    });
+
+    test('older reasoning models (o1, o3-mini, gpt-5) send max_completion_tokens and preserve reasoning normalization', async () => {
+        for (const model of ['o1', 'o3-mini', 'gpt-5']) {
+            const calls = captureRequests();
+            const client = createClient({ model, url: 'https://api.openai.com/v1', thinking: 'high' });
+
+            await client.chat([{ role: 'user', content: 'hi' }], { maxTokens: 1234, temperature: 0.7 });
+            await client.chat([{ role: 'user', content: 'hi' }], { maxTokens: 600, temperature: 0.7, tools: [sampleTool] });
+
+            expect(calls[0]!.body!['max_completion_tokens']).toBe(1234);
+            expect(calls[0]!.body!['max_tokens']).toBeUndefined();
+            expect(calls[0]!.body!['temperature']).toBeUndefined();
+            expect(calls[0]!.body!['reasoning_effort']).toBe('high');
+
+            expect(calls[1]!.body!['max_completion_tokens']).toBe(600);
+            expect(calls[1]!.body!['max_tokens']).toBeUndefined();
+            expect(calls[1]!.body!['temperature']).toBeUndefined();
+            expect(calls[1]!.body!['reasoning_effort']).toBe('none');
+        }
+
+        // Strict third-party gateway also sends max_completion_tokens for older OpenAI reasoning models.
+        const gatewayCalls = captureRequests();
+        const gatewayClient = createClient({ model: 'o3-mini', url: 'https://openrouter.ai/api/v1' });
+        await gatewayClient.chat([{ role: 'user', content: 'hi' }], { maxTokens: 900 });
+        expect(gatewayCalls[0]!.body!['max_completion_tokens']).toBe(900);
+        expect(gatewayCalls[0]!.body!['max_tokens']).toBeUndefined();
+    });
+
+    test('unknown future model names on api.openai.com send max_completion_tokens and preserve temperature', async () => {
+        for (const model of ['gpt-7-future', 'unknown-openai-model', 'ft:gpt-6-luna:acme:custom']) {
+            const calls = captureRequests();
+            const client = createClient({ model, url: 'https://api.openai.com/v1' });
+
+            await client.chat([{ role: 'user', content: 'hi' }], { maxTokens: 512, temperature: 0.5 });
+            await drainStream(client.chatStream([{ role: 'user', content: 'hi' }], { maxTokens: 256, temperature: 0.5 }));
+
+            expect(calls).toHaveLength(2);
+            for (const [idx, expected] of [[0, 512], [1, 256]] as const) {
+                expect(calls[idx]!.body!['max_completion_tokens']).toBe(expected);
+                expect(calls[idx]!.body!['max_tokens']).toBeUndefined();
+                expect(calls[idx]!.body!['temperature']).toBe(0.5);
+                expect(calls[idx]!.body!['reasoning_effort']).toBeUndefined();
+            }
+        }
+    });
+
+    test('unknown/custom models on third-party OpenAI-compatible hosts keep max_tokens unless caller specifies max_completion_tokens', async () => {
+        for (const [url, model] of [
+            ['http://localhost:8000/v1', 'my-local-llama'],
+            ['http://localhost:8000/v1', 'unknown-model'],
+            ['https://openrouter.ai/api/v1', 'unknown-vendor-model'],
+            ['https://api.openai.com.example/v1', 'unknown-model'],
+        ] as const) {
+            const calls = captureRequests();
+            const client = createClient({ url, model });
+            await client.chat([{ role: 'user', content: 'hi' }], { maxTokens: 512, temperature: 0.6 });
+
+            expect(calls[0]!.body!['max_tokens']).toBe(512);
+            expect(calls[0]!.body!['max_completion_tokens']).toBeUndefined();
+            expect(calls[0]!.body!['temperature']).toBe(0.6);
+        }
+
+        // Explicit caller override via parameters is preserved verbatim on custom hosts.
+        const overrideCalls = captureRequests();
+        const customClient = createClient({ url: 'http://localhost:8000/v1', model: 'my-local-llama' });
+        await customClient.chat([{ role: 'user', content: 'hi' }], {
+            maxTokens: 1024,
+            parameters: { max_completion_tokens: 256 },
+        });
+        expect(overrideCalls[0]!.body!['max_completion_tokens']).toBe(256);
+        expect(overrideCalls[0]!.body!['max_tokens']).toBeUndefined();
     });
 });

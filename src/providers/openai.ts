@@ -42,7 +42,12 @@ import { gemmaArgsToJson, isGemmaDiffusionModel, parseGemmaDiffusionOutput } fro
 import { extractGemmaThoughtChannels, stripGemmaChannelMarkers } from '../gemma-channel.js';
 import { StreamLoopGuard } from '../stream-guard.js';
 import { LLMHttpError } from '../errors.js';
-import { isGPT62ReasoningModel, isPublicOpenAI, publishedOpenAIModelInfo } from './openai-model-catalog.js';
+import {
+    isGPT62ReasoningModel,
+    isPublicOpenAI,
+    isPublishedOpenAIModel,
+    publishedOpenAIModelInfo,
+} from './openai-model-catalog.js';
 import { ResponsesClient, parseModelVariant } from './openai-responses.js';
 import {
     DecisionContextLimitError,
@@ -142,19 +147,71 @@ function withInferredCapabilities(model: string, info: ModelMetadata): ModelMeta
     return { ...info, capabilities, capabilitiesSource: matched ? 'inferred' : 'assumed' };
 }
 
+/**
+ * Choose which Chat Completions output-token cap field to send for an endpoint
+ * and model.
+ *
+ * Decision order:
+ * 1. **Endpoint protocol (`https://api.openai.com`, `api.cerebras.ai`)** →
+ *    `'max_completion_tokens'`. OpenAI deprecated `max_tokens` across
+ *    `/v1/chat/completions` in favor of `max_completion_tokens` (accepted by
+ *    legacy `gpt-4o`/`gpt-4.1`, required by `o1`–`o4`, `gpt-5*`, `gpt-6*`, and
+ *    future/unknown OpenAI models); Cerebras did the same. Deciding by endpoint
+ *    protocol ensures models the client has never heard of on `api.openai.com`
+ *    send `max_completion_tokens` without extending a model-name regex.
+ * 2. **Other strict hosted OpenAI-compatible gateways** (`openrouter.ai`,
+ *    `api.groq.com`, `api.deepseek.com`, …) → `'max_completion_tokens'` when
+ *    the model is a known OpenAI reasoning model (`o*`, `gpt-5*`) or appears in
+ *    the published OpenAI model catalog (`MODEL_CATALOG`), and `'max_tokens'`
+ *    for third-party / unknown models so gateways that expect `max_tokens` keep
+ *    working.
+ * 3. **Self-hosted / custom OpenAI-compatible servers** (vLLM, llama.cpp,
+ *    Ollama `/v1`, LM Studio, custom gateways) → `'max_tokens'` by default for
+ *    broad server compatibility. An explicit `max_completion_tokens` in
+ *    `parameters` / `defaultParameters` is always preserved verbatim.
+ *
+ * Intentionally decoupled from {@link isOpenAIReasoningModel}, which also
+ * controls fixed-temperature stripping and `reasoning_effort` normalization —
+ * non-reasoning models on `api.openai.com` (`gpt-4o`, `gpt-6-luna`, unknown
+ * future chat models) keep caller-supplied `temperature`.
+ */
+export function openAIOutputTokenParam(
+    url: string | undefined,
+    model: string,
+): 'max_completion_tokens' | 'max_tokens' {
+    if (isPublicOpenAI(url) || isCerebrasEndpoint(url)) {
+        return 'max_completion_tokens';
+    }
+    const baseModel = parseModelVariant(model).model;
+    if (
+        isStrictOpenAICompatHost(url)
+        && (isOpenAIReasoningModel(baseModel) || isPublishedOpenAIModel(baseModel))
+    ) {
+        return 'max_completion_tokens';
+    }
+    return 'max_tokens';
+}
+
 function applyMaxTokensParam(
     params: Record<string, unknown>,
     maxTokens: number | undefined,
     url: string | undefined,
+    model: string,
 ): void {
-    if (maxTokens === undefined) return;
-    if (isCerebrasEndpoint(url)) {
-        if (params['max_completion_tokens'] === undefined && params['max_tokens'] === undefined) {
+    if (openAIOutputTokenParam(url, model) === 'max_completion_tokens') {
+        // Promote any legacy `max_tokens` carried in defaultParameters/parameters
+        // and strip it so endpoints that reject `max_tokens` (HTTP 400
+        // unsupported_parameter) only ever receive `max_completion_tokens`.
+        if (params['max_tokens'] !== undefined && params['max_completion_tokens'] === undefined) {
+            params['max_completion_tokens'] = params['max_tokens'];
+        }
+        delete params['max_tokens'];
+        if (maxTokens !== undefined && params['max_completion_tokens'] === undefined) {
             params['max_completion_tokens'] = maxTokens;
         }
         return;
     }
-    if (params['max_tokens'] === undefined && params['max_completion_tokens'] === undefined) {
+    if (maxTokens !== undefined && params['max_tokens'] === undefined && params['max_completion_tokens'] === undefined) {
         params['max_tokens'] = maxTokens;
     }
 }
@@ -1149,7 +1206,9 @@ export class OpenAICompatibleClient extends BaseLLMClient {
             // Diffusion vLLM builds generate exactly ONE 256-token block when
             // max_tokens is omitted — long turns get truncated mid-thought.
             // Give the model a real budget unless the caller set one.
-            if (body['max_tokens'] == null) body['max_tokens'] = 4096;
+            if (body['max_tokens'] == null && body['max_completion_tokens'] == null) {
+                body[openAIOutputTokenParam(this.options.url, this.familyModel)] = 4096;
+            }
         }
 
         this.applyFamilySamplingDefaults(body, this.resolveCallThinking(options));
@@ -1338,7 +1397,9 @@ export class OpenAICompatibleClient extends BaseLLMClient {
             if (tools?.length) body['tool_choice'] = 'none';
             // See the chat() gemma-native block: parser-less diffusion vLLM
             // needs an explicit output budget or it stops after one block.
-            if (body['max_tokens'] == null) body['max_tokens'] = 4096;
+            if (body['max_tokens'] == null && body['max_completion_tokens'] == null) {
+                body[openAIOutputTokenParam(this.options.url, this.familyModel)] = 4096;
+            }
         }
 
         this.applyFamilySamplingDefaults(body, this.resolveCallThinking(options));
@@ -2030,12 +2091,7 @@ export class OpenAICompatibleClient extends BaseLLMClient {
         const CAP = thinkingOn ? 16_384 : 8_192;
         const FLOOR = thinkingOn ? 2_048 : 256;
         const bound = Math.max(FLOOR, Math.min(CAP, window - promptEstimate - MARGIN));
-        // OpenAI reasoning models reject `max_tokens` — use `max_completion_tokens`.
-        if (isOpenAIReasoningModel(this.familyModel) && isStrictOpenAICompatHost(this.options.url)) {
-            body['max_completion_tokens'] = bound;
-        } else {
-            body['max_tokens'] = bound;
-        }
+        body[openAIOutputTokenParam(this.options.url, this.familyModel)] = bound;
     }
 
     /**
@@ -2100,7 +2156,7 @@ export class OpenAICompatibleClient extends BaseLLMClient {
         ) {
             params['prompt_cache_key'] = options.conversationId;
         }
-        applyMaxTokensParam(params, normalizeServingParameters(params, options), this.options.url);
+        applyMaxTokensParam(params, normalizeServingParameters(params, options), this.options.url, this.familyModel);
         if (this.options.omitResponseFormat) delete params['response_format'];
 
         // Unified thinking flag. Per-call overrides model config; only emitted
@@ -2136,20 +2192,16 @@ export class OpenAICompatibleClient extends BaseLLMClient {
         }
 
         // gpt-5.x / o-series reasoning models on strict hosted OpenAI-compat
-        // endpoints (api.openai.com, …) reject several /v1/chat/completions params
-        // with HTTP 400. Normalize the ones we may have set — all share one
-        // predicate (reasoning model AND strict host):
+        // endpoints (api.openai.com, …) reject non-default `temperature` and
+        // `reasoning_effort` alongside function tools with HTTP 400. Output-cap
+        // naming (`max_completion_tokens` vs `max_tokens`) is handled separately
+        // by `openAIOutputTokenParam` above so non-reasoning models on
+        // `api.openai.com` (`gpt-4o`, `gpt-6-luna`, unknown future models) still
+        // send `max_completion_tokens` without losing `temperature`.
         if (isOpenAIReasoningModel(this.familyModel) && isStrictOpenAICompatHost(this.options.url)) {
-            // (a) `max_tokens` is unsupported on these models — rename to
-            //     `max_completion_tokens` ("Unsupported parameter: 'max_tokens' …
-            //     Use 'max_completion_tokens' instead.").
-            if (params['max_tokens'] !== undefined && params['max_completion_tokens'] === undefined) {
-                params['max_completion_tokens'] = params['max_tokens'];
-            }
-            delete params['max_tokens'];
-            // (b) non-default `temperature` is rejected — omit it (server default = 1).
+            // (a) non-default `temperature` is rejected — omit it (server default = 1).
             delete params['temperature'];
-            // (c) `reasoning_effort` is rejected ALONGSIDE function tools unless
+            // (b) `reasoning_effort` is rejected ALONGSIDE function tools unless
             //     it is 'none' (routing tool turns through /v1/responses is the
             //     alternative; forcing 'none' is the minimal in-band fix).
             if ((options?.tools?.length ?? 0) > 0) {
