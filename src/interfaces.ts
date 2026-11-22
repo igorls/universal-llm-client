@@ -723,6 +723,12 @@ export interface LLMChatResponse<T = unknown> {
     /** Which provider served this response */
     provider?: string;
     /**
+     * Identifier of the router node (`ProviderEntry.id`, e.g. `openai-0`) that
+     * served this response when dispatched through `Router` / `AIModel`.
+     * Undefined when calling a provider client directly.
+     */
+    routerNodeId?: string;
+    /**
      * The model id the server reported for this call, when it reports one.
      * Differs from the requested name when that name is an alias such as
      * `default`, which a server answers with whichever model it loaded.

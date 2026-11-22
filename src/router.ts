@@ -132,6 +132,22 @@ export interface RouteOptions {
  */
 const SATURATED = Symbol('pool-saturated');
 
+/**
+ * Attach the serving router node id to a chat response in place so the original
+ * response object identity, prototype methods, and non-enumerable properties
+ * are preserved. Falls back to a shallow copy only if the object is non-extensible.
+ */
+function attachRouterNodeId<T extends LLMChatResponse | void>(response: T, nodeId: string): T {
+    if (response && typeof response === 'object') {
+        if (Object.isExtensible(response)) {
+            (response as LLMChatResponse).routerNodeId = nodeId;
+        } else {
+            return { ...(response as LLMChatResponse), routerNodeId: nodeId } as T;
+        }
+    }
+    return response;
+}
+
 export interface RouterConfig {
     /** Max retries per provider before failover (default: 2) */
     retriesPerProvider?: number;
@@ -364,7 +380,7 @@ export class Router {
      * are unchanged from the classic ordered chain.
      */
     async execute<T>(
-        fn: (client: BaseLLMClient) => Promise<T>,
+        fn: (client: BaseLLMClient, nodeId: string) => Promise<T>,
         context: string = 'execute',
         route?: RouteOptions,
     ): Promise<T> {
@@ -396,7 +412,7 @@ export class Router {
                 try {
                     for (let attempt = 0; attempt <= this.config.retriesPerProvider; attempt++) {
                         try {
-                            const result = await fn(provider.client);
+                            const result = await fn(provider.client, provider.id);
                             this.recordSuccess(provider.id, Date.now() - started);
                             return result;
                         } catch (error) {
@@ -561,13 +577,13 @@ export class Router {
     /** Run `fn` on one node with this router's retry/cooldown accounting. */
     private async dispatchTo<T>(
         provider: ProviderEntry,
-        fn: (client: BaseLLMClient) => Promise<T>,
+        fn: (client: BaseLLMClient, nodeId: string) => Promise<T>,
         context: string,
     ): Promise<T> {
         this.acquireSlot(provider.id);
         const started = Date.now();
         try {
-            const result = await fn(provider.client);
+            const result = await fn(provider.client, provider.id);
             this.recordSuccess(provider.id, Date.now() - started);
             return result;
         } catch (error) {
@@ -648,7 +664,7 @@ export class Router {
                             }
 
                             this.recordSuccess(provider.id, Date.now() - started);
-                            return returnValue;
+                            return attachRouterNodeId(returnValue, provider.id);
                         } catch (error) {
                             lastError = error instanceof Error ? error : new Error(String(error));
 
@@ -723,7 +739,7 @@ export class Router {
                         if (result.done) {
                             finished = true;
                             this.recordSuccess(provider.id, Date.now() - started);
-                            return result.value;
+                            return attachRouterNodeId(result.value, provider.id);
                         }
                         emitted = true;
                         yield result.value;
@@ -791,7 +807,7 @@ export class Router {
         }
 
         return this.execute(
-            client => client.chat(messages, options),
+            async (client, nodeId) => attachRouterNodeId(await client.chat(messages, options), nodeId),
             'chat',
             { sessionKey: options?.sessionKey },
         );
@@ -834,7 +850,7 @@ export class Router {
 
         // Get response from provider
         const response = await this.execute(
-            client => client.chat(messages, structuredOptions),
+            async (client, nodeId) => attachRouterNodeId(await client.chat(messages, structuredOptions), nodeId),
             'chatWithStructuredOutput',
         );
 
@@ -926,7 +942,7 @@ export class Router {
         options?: ChatOptions & { maxIterations?: number },
     ): Promise<LLMChatResponse> {
         return this.execute(
-            client => client.chatWithTools(messages, options),
+            async (client, nodeId) => attachRouterNodeId(await client.chatWithTools(messages, options), nodeId),
             'chatWithTools',
             { sessionKey: options?.sessionKey },
         );
