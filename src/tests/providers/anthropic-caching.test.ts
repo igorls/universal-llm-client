@@ -121,3 +121,98 @@ test('tool results use the Anthropic wire identifier and opt-out remains availab
     expect(request.messages.at(-1).content[0]).toMatchObject({ type: 'tool_result', tool_use_id: 'fixture-call' });
     expect(request.messages.at(-1).content[0]).not.toHaveProperty('tool_call_id');
 });
+
+test('toolChoice "none" emits { type: "none" } while keeping tools byte-identical for cache-reusing forks', async () => {
+    const capturedBodies: Array<Record<string, unknown>> = [];
+    const streamFrames = [
+        { type: 'message_start', message: response },
+        { type: 'message_delta', delta: { stop_reason: 'end_turn' }, usage: rawUsage },
+        { type: 'message_stop' },
+    ];
+    globalThis.fetch = (async (_url, init) => {
+        const body = JSON.parse(String(init?.body)) as Record<string, unknown>;
+        capturedBodies.push(body);
+        if (body['stream']) {
+            return new Response(streamFrames.map((event) => `data: ${JSON.stringify(event)}\n\n`).join(''), {
+                headers: { 'content-type': 'text/event-stream' },
+            });
+        }
+        return Response.json(response);
+    }) as typeof fetch;
+
+    const tools = [
+        {
+            type: 'function' as const,
+            function: {
+                name: 'read_file',
+                description: 'Read a file from disk',
+                parameters: {
+                    type: 'object' as const,
+                    properties: { path: { type: 'string' } },
+                    required: ['path'],
+                },
+            },
+        },
+    ];
+    const messages = [
+        { role: 'system' as const, content: 'Stable system prompt' },
+        { role: 'user' as const, content: 'Inspect foo.ts' },
+    ];
+
+    await client().chat(messages, { tools, toolChoice: 'auto', enablePromptCaching: true });
+    await client().chat(messages, { tools, toolChoice: 'none', enablePromptCaching: true });
+    await client().chat(messages, { tools, toolChoice: 'required', enablePromptCaching: true });
+
+    const stream = client().chatStream(messages, { tools, toolChoice: 'none', enablePromptCaching: true });
+    let next = await stream.next();
+    while (!next.done) next = await stream.next();
+
+    const [autoBody, noneBody, requiredBody, streamNoneBody] = capturedBodies;
+    expect(autoBody!['tool_choice']).toEqual({ type: 'auto' });
+    expect(noneBody!['tool_choice']).toEqual({ type: 'none' });
+    expect(requiredBody!['tool_choice']).toEqual({ type: 'any' });
+    expect(streamNoneBody!['tool_choice']).toEqual({ type: 'none' });
+
+    // Tool definitions must remain byte-identical across auto and none so the
+    // prompt prefix cache stays warm on tool-disabled forks.
+    expect(JSON.stringify(noneBody!['tools'])).toBe(JSON.stringify(autoBody!['tools']));
+    expect(JSON.stringify(streamNoneBody!['tools'])).toBe(JSON.stringify(autoBody!['tools']));
+});
+
+test('omits tool_choice when tools are omitted or empty', async () => {
+    const capturedBodies: Array<Record<string, unknown>> = [];
+    const streamFrames = [
+        { type: 'message_start', message: response },
+        { type: 'message_delta', delta: { stop_reason: 'end_turn' }, usage: rawUsage },
+        { type: 'message_stop' },
+    ];
+    globalThis.fetch = (async (_url, init) => {
+        const body = JSON.parse(String(init?.body)) as Record<string, unknown>;
+        capturedBodies.push(body);
+        if (body['stream']) {
+            return new Response(streamFrames.map((event) => `data: ${JSON.stringify(event)}\n\n`).join(''), {
+                headers: { 'content-type': 'text/event-stream' },
+            });
+        }
+        return Response.json(response);
+    }) as typeof fetch;
+
+    const messages = [{ role: 'user' as const, content: 'Answer directly without tools' }];
+
+    await client().chat(messages, { toolChoice: 'none' });
+    await client().chat(messages, { tools: [], toolChoice: 'none' });
+    await client().chat(messages, { toolChoice: 'auto' });
+    await client().chat(messages, { tools: [], toolChoice: 'required' });
+
+    for (const streamOpts of [{ toolChoice: 'none' as const }, { tools: [], toolChoice: 'none' as const }]) {
+        const stream = client().chatStream(messages, streamOpts);
+        let next = await stream.next();
+        while (!next.done) next = await stream.next();
+    }
+
+    expect(capturedBodies).toHaveLength(6);
+    for (const body of capturedBodies) {
+        expect(Object.prototype.hasOwnProperty.call(body, 'tools')).toBe(false);
+        expect(Object.prototype.hasOwnProperty.call(body, 'tool_choice')).toBe(false);
+    }
+});

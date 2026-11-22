@@ -122,7 +122,7 @@ interface AnthropicRequest {
               cache_control?: { type: 'ephemeral' };
           }>;
     readonly tools?: AnthropicToolDef[];
-    readonly tool_choice?: { readonly type: 'auto' | 'any' | 'tool'; readonly name?: string };
+    readonly tool_choice?: { readonly type: 'auto' | 'any' | 'tool' | 'none'; readonly name?: string };
     readonly stream?: boolean;
     readonly temperature?: number;
     readonly thinking?:
@@ -857,14 +857,16 @@ export class AnthropicClient extends BaseLLMClient {
             options?.tools ?? (Object.keys(this.toolRegistry).length > 0 ? this.getToolDefinitions() : undefined);
         const anthropicTools = tools?.map((t) => this.convertToolDef(t));
 
-        // Map tool_choice
+        // Map tool_choice (Anthropic rejects tool_choice unless non-empty tools are sent)
         let toolChoice: AnthropicRequest['tool_choice'];
-        if (options?.toolChoice === 'required') {
-            toolChoice = { type: 'any' };
-        } else if (options?.toolChoice === 'none') {
-            toolChoice = { type: 'auto' }; // Anthropic doesn't have 'none', closest is 'auto'
-        } else if (options?.toolChoice === 'auto') {
-            toolChoice = { type: 'auto' };
+        if (anthropicTools?.length) {
+            if (options?.toolChoice === 'required') {
+                toolChoice = { type: 'any' };
+            } else if (options?.toolChoice === 'none') {
+                toolChoice = { type: 'none' };
+            } else if (options?.toolChoice === 'auto') {
+                toolChoice = { type: 'auto' };
+            }
         }
 
         // Unified thinking flag. Per-call overrides model config. The model card
