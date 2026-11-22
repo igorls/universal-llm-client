@@ -125,6 +125,15 @@ export function isEndpointDown(
     return true;
 }
 
+/**
+ * Read-only check of whether `url` is currently marked down, without starting
+ * a background recovery probe or mutating endpoint state.
+ */
+export function peekEndpointDown(url: string): boolean {
+    const key = endpointKey(url);
+    return key ? endpoints.get(key)?.down === true : false;
+}
+
 /** Forget every endpoint record. For tests. */
 export function resetEndpointHealth(): void {
     endpoints.clear();

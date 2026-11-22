@@ -22,6 +22,7 @@ import {
     isEndpointDown,
     markEndpointDown,
     markEndpointUp,
+    peekEndpointDown,
     type ConnectivityProbe,
     type EndpointAvailability,
 } from './endpoint-health.js';
@@ -123,6 +124,18 @@ export interface RouteOptions {
      * it is rethrown without trying another provider or counting against one.
      */
     signal?: AbortSignal;
+    /**
+     * Pin routing to one specific node (`ProviderEntry.id`). Fails fast with
+     * zero retries, zero fallback, zero concurrency-cap waiting, and isolated
+     * health accounting (never mutates cooldown, failure counts, or shared
+     * endpoint-down state).
+     */
+    pinNodeId?: string;
+    /**
+     * Restrict dispatch to a single primary-tier candidate with zero peer
+     * fallback, zero lower-tier fallback, and zero `failover` audit events.
+     */
+    disableFailover?: boolean;
 }
 
 /**
@@ -384,6 +397,13 @@ export class Router {
         context: string = 'execute',
         route?: RouteOptions,
     ): Promise<T> {
+        if (route?.pinNodeId !== undefined) {
+            return this.executePinned(route.pinNodeId, fn, context);
+        }
+        if (route?.disableFailover === true) {
+            return this.executeWithoutFailover(fn, context, route);
+        }
+
         if (!this.ensureAnyAvailable(context)) {
             throw new Error('No available LLM providers. All providers are unhealthy or in cooldown.');
         }
@@ -409,6 +429,7 @@ export class Router {
                 this.acquireSlot(provider.id);
                 const started = Date.now();
                 let disposition: FailureDisposition = { retry: true, cooldown: false };
+                // Keep retry & failure-accounting loop in step with executeWithoutFailover().
                 try {
                     for (let attempt = 0; attempt <= this.config.retriesPerProvider; attempt++) {
                         try {
@@ -619,6 +640,13 @@ export class Router {
         context: string = 'stream',
         route?: RouteOptions,
     ): AsyncGenerator<DecodedEvent, LLMChatResponse | void, unknown> {
+        if (route?.pinNodeId !== undefined) {
+            return yield* this.executeStreamPinned(route.pinNodeId, fn, context);
+        }
+        if (route?.disableFailover === true) {
+            return yield* this.executeStreamWithoutFailover(fn, context, route);
+        }
+
         if (!this.ensureAnyAvailable(context)) {
             throw new Error('No available LLM providers for streaming.');
         }
@@ -647,6 +675,7 @@ export class Router {
                 let emitted = false;
                 this.acquireSlot(provider.id);
                 const started = Date.now();
+                // Keep retry & failure-accounting loop in step with executeStreamWithoutFailover().
                 try {
                     for (let attempt = 0; ; attempt++) {
                         try {
@@ -764,6 +793,337 @@ export class Router {
     }
 
     // ========================================================================
+    // Isolated Pinned & No-Failover Dispatch (early branches)
+    // ========================================================================
+
+    private routeOptionsFromChat(options?: ChatOptions): RouteOptions | undefined {
+        if (!options) return undefined;
+        const hasPin = options.pinNodeId !== undefined;
+        const disableFailover = options.disableFailover === true;
+        if (options.sessionKey === undefined && !hasPin && !disableFailover) {
+            return undefined;
+        }
+        return {
+            ...(options.sessionKey !== undefined ? { sessionKey: options.sessionKey } : {}),
+            ...(hasPin ? { pinNodeId: options.pinNodeId } : {}),
+            ...(disableFailover ? { disableFailover: true } : {}),
+            ...(disableFailover && options.signal !== undefined ? { signal: options.signal } : {}),
+        };
+    }
+
+    /**
+     * Route options for structured convenience paths (`chatWithStructuredOutput`,
+     * `generateStructured`, `generateStructuredStream`). Intentionally omits
+     * `sessionKey` so un-pinned structured calls preserve their exact pre-pinning
+     * routing behavior even when `options.sessionKey` is set.
+     */
+    private structuredRouteOptionsFromChat(options?: ChatOptions): RouteOptions | undefined {
+        if (!options) return undefined;
+        const hasPin = options.pinNodeId !== undefined;
+        const disableFailover = options.disableFailover === true;
+        if (!hasPin && !disableFailover) {
+            return undefined;
+        }
+        return {
+            ...(hasPin ? { pinNodeId: options.pinNodeId } : {}),
+            ...(disableFailover ? { disableFailover: true } : {}),
+            ...(disableFailover && options.signal !== undefined ? { signal: options.signal } : {}),
+        };
+    }
+
+    /** Read-only availability check for pinned calls — never mutates health state. */
+    private isPinnedNodeAvailable(id: string): boolean {
+        const h = this.health.get(id);
+        if (!h) return false;
+        if (h.healthy) return true;
+        return h.cooldownUntil !== undefined && Date.now() >= h.cooldownUntil;
+    }
+
+    private resolvePinnedProvider(pinNodeId: string, stream: boolean): ProviderEntry {
+        const wrap = (message: string): Error => {
+            const err = new Error(message);
+            return stream ? tagStreamError(err, false) : err;
+        };
+
+        const provider = this.providers.find(p => p.id === pinNodeId);
+        if (!provider) {
+            throw wrap(`Pinned provider node "${pinNodeId}" is not configured.`);
+        }
+        if (!this.isPinnedNodeAvailable(provider.id)) {
+            throw wrap(`Pinned provider node "${pinNodeId}" is unavailable or in cooldown.`);
+        }
+        if (peekEndpointDown(provider.client.url)) {
+            throw wrap(`Pinned provider node "${pinNodeId}" endpoint is currently marked down.`);
+        }
+        if (!this.hasCapacity(provider)) {
+            throw wrap(
+                `Pinned provider node "${pinNodeId}" is saturated at its concurrency cap (${this.inflight(provider.id)}/${provider.maxConcurrent}).`,
+            );
+        }
+        return provider;
+    }
+
+    /**
+     * Best-effort pinned dispatch: hits only `pinNodeId`, fails fast with zero
+     * retries/fallback/queueing, and never mutates health, cooldown, or shared
+     * endpoint-down state.
+     */
+    private async executePinned<T>(
+        pinNodeId: string,
+        fn: (client: BaseLLMClient, nodeId: string) => Promise<T>,
+        context: string,
+    ): Promise<T> {
+        const provider = this.resolvePinnedProvider(pinNodeId, false);
+        this.acquireSlot(provider.id);
+        try {
+            return await fn(provider.client, provider.id);
+        } catch (error) {
+            const failure = error instanceof Error ? error : new Error(String(error));
+            this.auditor.record({
+                timestamp: Date.now(),
+                type: 'error',
+                provider: provider.id,
+                model: provider.modelOverride ?? provider.client.model,
+                error: failure.message,
+                metadata: { context, pinned: true, retryable: false },
+            });
+            throw failure;
+        } finally {
+            this.releaseSlot(provider.id);
+        }
+    }
+
+    /**
+     * Streaming counterpart of `executePinned`: same fail-fast and health-accounting
+     * isolation guarantees, with clean stream close and slot release in `finally`.
+     */
+    private async *executeStreamPinned(
+        pinNodeId: string,
+        fn: (client: BaseLLMClient) => AsyncGenerator<DecodedEvent, LLMChatResponse | void, unknown>,
+        context: string,
+    ): AsyncGenerator<DecodedEvent, LLMChatResponse | void, unknown> {
+        const provider = this.resolvePinnedProvider(pinNodeId, true);
+        this.acquireSlot(provider.id);
+        let emitted = false;
+        let finished = false;
+        let stream: AsyncGenerator<DecodedEvent, LLMChatResponse | void, unknown> | undefined;
+        try {
+            stream = fn(provider.client);
+            while (true) {
+                const result = await stream.next();
+                if (result.done) {
+                    finished = true;
+                    return attachRouterNodeId(result.value, provider.id);
+                }
+                emitted = true;
+                yield result.value;
+            }
+        } catch (error) {
+            finished = true;
+            const failure = error instanceof Error ? error : new Error(String(error));
+            this.auditor.record({
+                timestamp: Date.now(),
+                type: 'error',
+                provider: provider.id,
+                model: provider.modelOverride ?? provider.client.model,
+                error: failure.message,
+                metadata: {
+                    context,
+                    pinned: true,
+                    phase: emitted ? 'mid-stream' : 'pre-stream',
+                    failedOver: false,
+                },
+            });
+            throw tagStreamError(failure, emitted);
+        } finally {
+            try {
+                if (!finished && stream) await stream.return?.(undefined);
+            } finally {
+                this.releaseSlot(provider.id);
+            }
+        }
+    }
+
+    /** Select a single candidate from the primary tier with zero peer/tier fallback. */
+    private selectPrimaryCandidate(
+        sessionKey: string | undefined,
+        stream: boolean,
+    ): ProviderEntry {
+        const wrap = (message: string): Error => {
+            const err = new Error(message);
+            return stream ? tagStreamError(err, false) : err;
+        };
+
+        const priorities = this.poolPriorities();
+        if (priorities.length === 0) {
+            throw wrap(
+                stream
+                    ? 'No available LLM providers for streaming.'
+                    : 'No available LLM providers. All providers are unhealthy or in cooldown.',
+            );
+        }
+
+        const primaryPriority = priorities[0]!;
+        const healthy = this.providers.filter(
+            p => p.priority === primaryPriority && this.isAvailable(p.id),
+        );
+        if (healthy.length === 0) {
+            throw wrap('No available primary-tier LLM provider (failover is disabled).');
+        }
+
+        const reachable = healthy.filter(p => !this.endpointDown(p));
+        if (reachable.length === 0) {
+            throw wrap('Primary-tier LLM provider endpoint is currently marked down (failover is disabled).');
+        }
+
+        const ordered = sessionKey && reachable.length > 1
+            ? [...reachable].sort(
+                (a, b) => Router.affinityScore(sessionKey, b.id) - Router.affinityScore(sessionKey, a.id),
+            )
+            : [...reachable].sort((a, b) => this.inflight(a.id) - this.inflight(b.id));
+
+        const candidate = ordered.find(p => this.hasCapacity(p));
+        if (!candidate) {
+            throw wrap('Primary-tier LLM providers are saturated at their concurrency cap (failover is disabled).');
+        }
+        return candidate;
+    }
+
+    /**
+     * Single-candidate primary-tier dispatch with failover disabled.
+     * Keep the retry & failure-accounting loop in step with `execute()`.
+     */
+    private async executeWithoutFailover<T>(
+        fn: (client: BaseLLMClient, nodeId: string) => Promise<T>,
+        context: string,
+        route: RouteOptions,
+    ): Promise<T> {
+        const provider = this.selectPrimaryCandidate(route.sessionKey, false);
+        if (this.needsColdProbe(provider) && !(await this.coldNodeAlive(provider, context))) {
+            throw new Error(`cold-node liveness probe timed out: ${provider.id}`);
+        }
+
+        this.acquireSlot(provider.id);
+        const started = Date.now();
+        let lastError: Error | undefined;
+        let disposition: FailureDisposition = { retry: true, cooldown: false };
+        try {
+            for (let attempt = 0; attempt <= this.config.retriesPerProvider; attempt++) {
+                try {
+                    const result = await fn(provider.client, provider.id);
+                    this.recordSuccess(provider.id, Date.now() - started);
+                    return result;
+                } catch (error) {
+                    lastError = error instanceof Error ? error : new Error(String(error));
+                    this.noteUnreachable(provider, lastError);
+                    if (route.signal?.aborted) throw lastError;
+                    disposition = classifyFailure(lastError);
+                    this.auditor.record({
+                        timestamp: Date.now(),
+                        type: 'error',
+                        provider: provider.id,
+                        model: provider.modelOverride ?? provider.client.model,
+                        error: lastError.message,
+                        metadata: { attempt, context, retryable: disposition.retry },
+                    });
+                    if (!disposition.retry) break;
+                    if (attempt >= this.config.retriesPerProvider) break;
+                    if (!(await this.waitBeforeRetry(provider, lastError, attempt, context, false, route.signal))) break;
+                }
+            }
+        } finally {
+            this.releaseSlot(provider.id);
+        }
+
+        if (!disposition.blameless) this.recordFailure(provider.id, { cooldown: disposition.cooldown });
+        throw lastError ?? new Error('Primary provider failed');
+    }
+
+    /**
+     * Streaming single-candidate primary-tier dispatch with failover disabled.
+     * Keep the retry & failure-accounting loop in step with `executeStream()`.
+     */
+    private async *executeStreamWithoutFailover(
+        fn: (client: BaseLLMClient) => AsyncGenerator<DecodedEvent, LLMChatResponse | void, unknown>,
+        context: string,
+        route: RouteOptions,
+    ): AsyncGenerator<DecodedEvent, LLMChatResponse | void, unknown> {
+        const provider = this.selectPrimaryCandidate(route.sessionKey, true);
+        if (this.needsColdProbe(provider) && !(await this.coldNodeAlive(provider, context))) {
+            throw tagStreamError(new Error(`cold-node liveness probe timed out: ${provider.id}`), false);
+        }
+
+        this.acquireSlot(provider.id);
+        const started = Date.now();
+        let emitted = false;
+        let activeStream: AsyncGenerator<DecodedEvent, LLMChatResponse | void, unknown> | undefined;
+        let streamFinished = false;
+        let lastError: Error | undefined;
+        try {
+            for (let attempt = 0; ; attempt++) {
+                activeStream = undefined;
+                streamFinished = false;
+                try {
+                    const stream = fn(provider.client);
+                    activeStream = stream;
+                    let returnValue: LLMChatResponse | void;
+
+                    while (true) {
+                        const result = await stream.next();
+                        if (result.done) {
+                            streamFinished = true;
+                            returnValue = result.value;
+                            break;
+                        }
+                        emitted = true;
+                        yield result.value;
+                    }
+
+                    this.recordSuccess(provider.id, Date.now() - started);
+                    return attachRouterNodeId(returnValue, provider.id);
+                } catch (error) {
+                    streamFinished = true;
+                    lastError = error instanceof Error ? error : new Error(String(error));
+
+                    if (emitted) {
+                        this.recordFailure(provider.id, { cooldown: false });
+                        this.auditor.record({
+                            timestamp: Date.now(),
+                            type: 'error',
+                            provider: provider.id,
+                            error: lastError.message,
+                            metadata: { context, phase: 'mid-stream', failedOver: false },
+                        });
+                        throw tagStreamError(lastError, true);
+                    }
+
+                    this.noteUnreachable(provider, lastError);
+                    if (route.signal?.aborted) throw tagStreamError(lastError, false);
+
+                    const disposition = classifyFailure(lastError);
+                    if (
+                        disposition.retry
+                        && attempt < this.config.retriesPerProvider
+                        && (await this.waitBeforeRetry(provider, lastError, attempt, context, true, route.signal))
+                    ) {
+                        continue;
+                    }
+                    if (!disposition.blameless) {
+                        this.recordFailure(provider.id, { cooldown: disposition.cooldown });
+                    }
+                    throw tagStreamError(lastError, false);
+                }
+            }
+        } finally {
+            try {
+                if (!streamFinished && activeStream) await activeStream.return?.(undefined);
+            } finally {
+                this.releaseSlot(provider.id);
+            }
+        }
+    }
+
+    // ========================================================================
     // Convenience Methods
     // ========================================================================
 
@@ -809,7 +1169,7 @@ export class Router {
         return this.execute(
             async (client, nodeId) => attachRouterNodeId(await client.chat(messages, options), nodeId),
             'chat',
-            { sessionKey: options?.sessionKey },
+            this.routeOptionsFromChat(options),
         );
     }
 
@@ -852,6 +1212,7 @@ export class Router {
         const response = await this.execute(
             async (client, nodeId) => attachRouterNodeId(await client.chat(messages, structuredOptions), nodeId),
             'chatWithStructuredOutput',
+            this.structuredRouteOptionsFromChat(options),
         );
 
         // If the response contains tool calls, skip validation and return as-is
@@ -944,7 +1305,7 @@ export class Router {
         return this.execute(
             async (client, nodeId) => attachRouterNodeId(await client.chatWithTools(messages, options), nodeId),
             'chatWithTools',
-            { sessionKey: options?.sessionKey },
+            this.routeOptionsFromChat(options),
         );
     }
 
@@ -964,7 +1325,7 @@ export class Router {
         return yield* this.executeStream(
             client => client.chatStream(messages, options),
             'chatStream',
-            { sessionKey: options?.sessionKey },
+            this.routeOptionsFromChat(options),
         );
     }
 
@@ -1092,6 +1453,7 @@ export class Router {
         const response = await this.execute(
             client => client.chat(messages, structuredOptions),
             'generateStructured',
+            this.structuredRouteOptionsFromChat(options),
         );
 
         // Parse and validate the response
@@ -1200,6 +1562,7 @@ export class Router {
         const stream = this.executeStream(
             client => client.chatStream(messages, structuredOptions),
             'generateStructuredStream',
+            this.structuredRouteOptionsFromChat(options),
         );
 
         // Accumulate text and yield partial validated objects

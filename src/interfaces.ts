@@ -553,6 +553,20 @@ export interface ChatOptions {
      * unhealthy preferred node falls through to the next-best.
      */
     sessionKey?: string;
+    /**
+     * Pin routing to a single router node (`ProviderEntry.id`, e.g. the
+     * `routerNodeId` returned by a prior response) — NEVER sent to the provider
+     * API. Fails fast with zero retries, zero fallback, zero concurrency-cap
+     * waiting, and isolated health accounting (never mutates cooldown, failure
+     * counts, or shared endpoint-down state).
+     */
+    pinNodeId?: string;
+    /**
+     * Disable failover across peer nodes and lower priority tiers — NEVER sent
+     * to the provider API. Restricts dispatch to a single candidate in the
+     * primary tier with zero peer/tier fallback and zero `failover` audit events.
+     */
+    disableFailover?: boolean;
     /** Responses transport conversation/session header. Scoped to this call, never shared mutable client state. */
     conversationId?: string;
     /** Tool definitions (auto-populated from registry if not set) */
