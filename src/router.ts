@@ -332,16 +332,18 @@ export class Router {
         return this.providers.map(p => p.client);
     }
 
+    /** Read-only snapshot of every provider node. Never mutates health state or starts probes. */
     getStatus(): ProviderStatus[] {
         return this.providers.map(p => {
+            const h = this.health.get(p.id);
             const m = this.metrics.get(p.id);
             return {
                 id: p.id,
-                healthy: this.isAvailable(p.id),
-                endpointDown: this.endpointDown(p),
+                healthy: this.peekAvailable(p.id),
+                endpointDown: peekEndpointDown(p.client.url),
                 active: true,
-                consecutiveFailures: this.health.get(p.id)?.consecutiveFailures ?? 0,
-                cooldownUntil: this.health.get(p.id)?.cooldownUntil,
+                consecutiveFailures: h?.consecutiveFailures ?? 0,
+                cooldownUntil: h?.cooldownUntil,
                 model: p.modelOverride ?? p.client.model,
                 url: p.client.url,
                 priority: p.priority,
@@ -831,14 +833,6 @@ export class Router {
         };
     }
 
-    /** Read-only availability check for pinned calls — never mutates health state. */
-    private isPinnedNodeAvailable(id: string): boolean {
-        const h = this.health.get(id);
-        if (!h) return false;
-        if (h.healthy) return true;
-        return h.cooldownUntil !== undefined && Date.now() >= h.cooldownUntil;
-    }
-
     private resolvePinnedProvider(pinNodeId: string, stream: boolean): ProviderEntry {
         const wrap = (message: string): Error => {
             const err = new Error(message);
@@ -849,7 +843,7 @@ export class Router {
         if (!provider) {
             throw wrap(`Pinned provider node "${pinNodeId}" is not configured.`);
         }
-        if (!this.isPinnedNodeAvailable(provider.id)) {
+        if (!this.peekAvailable(provider.id)) {
             throw wrap(`Pinned provider node "${pinNodeId}" is unavailable or in cooldown.`);
         }
         if (peekEndpointDown(provider.client.url)) {
@@ -1649,6 +1643,14 @@ export class Router {
     // ========================================================================
     // Health Management
     // ========================================================================
+
+    /** Read-only availability check — never clears expired cooldowns or mutates health state. */
+    private peekAvailable(id: string): boolean {
+        const h = this.health.get(id);
+        if (!h) return false;
+        if (h.healthy) return true;
+        return h.cooldownUntil !== undefined && Date.now() >= h.cooldownUntil;
+    }
 
     private isAvailable(id: string): boolean {
         const h = this.health.get(id);

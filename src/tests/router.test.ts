@@ -283,6 +283,83 @@ describe('Router', () => {
             const failStatus = status.find(s => s.id === 'fail');
             expect(failStatus!.healthy).toBe(true);
         });
+
+        it('getStatus() is read-only: repeated calls with an expired cooldown and a down endpoint change no health state and send no probe', async () => {
+            let probeCalls = 0;
+            let coolingCalls = 0;
+            let downCalls = 0;
+
+            const r = new Router({
+                coldProbeTimeoutMs: 0,
+                retriesPerProvider: 0,
+                maxFailures: 2,
+                cooldownMs: 40,
+                connectivityProbe: async () => {
+                    probeCalls++;
+                    return true;
+                },
+            });
+
+            r.addProvider({
+                id: 'cooling',
+                client: new MockClient('cooling', {
+                    chatFn: async () => {
+                        coolingCalls++;
+                        throw new Error('always fails');
+                    },
+                }),
+                priority: 0,
+            });
+            r.addProvider({ id: 'backup', client: new MockClient('backup'), priority: 1 });
+
+            // Put 'cooling' into cooldown (maxFailures = 2, falls over to backup)
+            await r.chat([{ role: 'user', content: '1' }]);
+            await r.chat([{ role: 'user', content: '2' }]);
+            const coolingCallsAfterSetup = coolingCalls;
+
+            // Register a down endpoint whose recovery probe is immediately due (retryAfterMs: 0)
+            r.addProvider({
+                id: 'down',
+                client: new MockClient('down', {
+                    chatFn: async () => {
+                        downCalls++;
+                        return { message: { role: 'assistant', content: 'unexpected' }, provider: 'down' };
+                    },
+                }),
+                priority: 0,
+                availability: { status: 'down', checkedAt: '1970-01-01T00:00:00.000Z', retryAfterMs: 0 },
+            });
+
+            const beforeExpiry = r.getStatus().find(s => s.id === 'cooling')!;
+            expect(beforeExpiry.healthy).toBe(false);
+            expect(beforeExpiry.consecutiveFailures).toBe(2);
+            expect(typeof beforeExpiry.cooldownUntil).toBe('number');
+            expect(probeCalls).toBe(0);
+
+            // Wait until the cooldown has expired
+            await new Promise(resolve => setTimeout(resolve, 60));
+
+            const first = r.getStatus();
+            await new Promise(resolve => setTimeout(resolve, 0));
+            const second = r.getStatus();
+            await new Promise(resolve => setTimeout(resolve, 0));
+            const third = r.getStatus();
+
+            expect(second).toEqual(first);
+            expect(third).toEqual(first);
+
+            const coolingAfter = third.find(s => s.id === 'cooling')!;
+            expect(coolingAfter.healthy).toBe(true);
+            expect(coolingAfter.consecutiveFailures).toBe(2);
+            expect(coolingAfter.cooldownUntil).toBe(beforeExpiry.cooldownUntil);
+
+            const downAfter = third.find(s => s.id === 'down')!;
+            expect(downAfter.endpointDown).toBe(true);
+
+            expect(probeCalls).toBe(0);
+            expect(coolingCalls).toBe(coolingCallsAfterSetup);
+            expect(downCalls).toBe(0);
+        });
     });
 
     describe('tool registration', () => {
