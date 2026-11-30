@@ -9,6 +9,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- **Decision wiring in one place** — `decisionApiFor(url, provider?)` decides which decision API a server speaks (OpenAI's, Gemini's, TypeSafe's by host or provider kind; System One otherwise), and the OpenAI-compatible client follows it when `decisionApi` is unset. `createDecisionClient({ url, model, apiKey?, provider?, timeout?, headers? })` returns the client for any decision server. For proxies, `translateSystemOneRequest(api, body, model)` forwards a System One request to any API and `reply()` returns the System One answer; `toSystemOneResponse` is the serializer (the inverse of `parseDecisionResponse`). `TYPESAFE_IMAGES_HEADER` is exported.
+
+### Fixed
+
+- `LLMHttpError` compiles under `exactOptionalPropertyTypes`: `url` is set only when given.
+
 - **Decisions across vendors (`src/decision-protocols.ts`)** — `decide()` now reaches OpenAI's Decisions API (`openai` provider on `api.openai.com`, or `decisionApi: 'openai'`), Gemini's Decisions API (`google` provider, `gemini-decision-1`) and TypeSafe (new `typesafe` provider, `https://api.typesafe.ai`, Jev). Requests are translated from the System One shape and answers back to it, so the same questions get the same answer types from any of them, and a provider list can mix them with the usual failover. TypeSafe images travel as `assets` with the images header. Exports: `DecisionApi`, `defaultOpenAIDecisionApi`, the request builders and response parsers, `GEMINI_DECISIONS_URL`, `TYPESAFE_URL`. `ProviderConfig.decisionApi` and `AIModelApiType.TypeSafe` are new. Vertex still has no decision endpoint.
 
 - **`prompt_cache_key` forwarding on OpenAI and ChatGPT subscription hosts** — `OpenAICompatibleClient` (on `api.openai.com`) and `ResponsesClient` (on `api.openai.com` and `chatgpt.com`) forward a non-blank `conversationId` as `prompt_cache_key` when not already set in request parameters.

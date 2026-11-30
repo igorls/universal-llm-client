@@ -24,6 +24,7 @@
 import {
     DecisionResponseError,
     parseDecisionResponse,
+    toSystemOneResponse,
     type DecisionQuestion,
     type DecisionQuestions,
     type DecisionResult,
@@ -40,13 +41,33 @@ export type DecisionApi = 'systemone' | 'typesafe' | 'openai' | 'gemini';
 
 export const TYPESAFE_URL = 'https://api.typesafe.ai';
 
+function hostOf(url: string): string | null {
+    try {
+        return new URL(url).hostname;
+    } catch {
+        return null;
+    }
+}
+
+/**
+ * The decision API a server speaks: the one place that decides. The vendors'
+ * own hosts speak their own API (`api.openai.com`, `api.typesafe.ai`,
+ * `generativelanguage.googleapis.com`), as does a `google`/`gemini`/`typesafe`
+ * provider kind; every other server (NInfer, Ollama, any OpenAI-compatible
+ * server) speaks System One.
+ */
+export function decisionApiFor(url: string, provider?: string): DecisionApi {
+    const kind = provider?.trim().toLowerCase();
+    const host = hostOf(url);
+    if (kind === 'google' || kind === 'gemini' || host === 'generativelanguage.googleapis.com') return 'gemini';
+    if (kind === 'typesafe' || host === 'api.typesafe.ai') return 'typesafe';
+    if (host === 'api.openai.com') return 'openai';
+    return 'systemone';
+}
+
 /** OpenAI's own API host serves the Decisions API; an OpenAI-compatible server serves System One. */
 export function defaultOpenAIDecisionApi(url: string): 'systemone' | 'openai' {
-    try {
-        return new URL(url).hostname === 'api.openai.com' ? 'openai' : 'systemone';
-    } catch {
-        return 'systemone';
-    }
+    return decisionApiFor(url) === 'openai' ? 'openai' : 'systemone';
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {
@@ -284,4 +305,76 @@ export function parseGeminiDecisionResponse<const Questions extends DecisionQues
         url,
         { roundedProbabilities: true },
     );
+}
+
+// ============================================================================
+// Serving System One from another API (proxies)
+// ============================================================================
+
+/** How a proxy forwards one System One request to a server, and reads the answer back. */
+export interface SystemOneTranslation {
+    /** Path to post to, beside the server's base URL (the URL without any `/v1`). */
+    readonly path: string;
+    readonly body: Record<string, unknown>;
+    /** Headers this API needs beyond content type and auth. */
+    readonly headers: Readonly<Record<string, string>>;
+    /** How the server takes its key: `Authorization: Bearer`, or Gemini's `x-goog-api-key`. */
+    readonly auth: 'bearer' | 'x-goog-api-key';
+    /**
+     * The server's answer as the System One reply the caller expects. Validated
+     * like a client would: a refusal or a malformed answer throws.
+     */
+    readonly reply: (json: unknown) => Record<string, unknown>;
+}
+
+/**
+ * A System One request body (`POST /v1/systemone`: `model`, `state`,
+ * `questions`, optional `images` and NInfer's extensions) as `api` takes it.
+ * NInfer's extensions (`policy`, `temperature`) go only to a System One
+ * server; the vendors have no counterpart and never see them.
+ */
+export function translateSystemOneRequest(
+    api: DecisionApi,
+    body: Readonly<Record<string, unknown>>,
+    model: string,
+): SystemOneTranslation {
+    const questions = (isRecord(body['questions']) ? body['questions'] : {}) as DecisionQuestions;
+    const state = (body['state'] ?? '') as DecisionState;
+    const images = Array.isArray(body['images'])
+        ? (body['images'] as unknown[]).filter((image): image is string => typeof image === 'string')
+        : [];
+    if (api === 'openai') {
+        return {
+            path: '/v1/decisions',
+            body: openAIDecisionRequest(model, state, questions, images),
+            headers: {},
+            auth: 'bearer',
+            reply: json => toSystemOneResponse(questions, parseOpenAIDecisionResponse(questions, json, '')),
+        };
+    }
+    if (api === 'gemini') {
+        return {
+            path: '/v1beta/decisions',
+            body: geminiDecisionRequest(model, state, questions, images),
+            headers: {},
+            auth: 'x-goog-api-key',
+            reply: json => toSystemOneResponse(questions, parseGeminiDecisionResponse(questions, json, '', model)),
+        };
+    }
+    if (api === 'typesafe') {
+        return {
+            path: '/v1/systemone',
+            body: typesafeDecisionRequest(model, state, questions, images),
+            headers: images.length ? { ...TYPESAFE_IMAGES_HEADER } : {},
+            auth: 'bearer',
+            reply: json => toSystemOneResponse(questions, parseDecisionResponse(questions, json, '')),
+        };
+    }
+    return {
+        path: '/v1/systemone',
+        body: { ...body, model },
+        headers: {},
+        auth: 'bearer',
+        reply: json => (isRecord(json) ? json : {}),
+    };
 }

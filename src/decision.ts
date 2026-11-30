@@ -361,3 +361,38 @@ export function isDecisionContextLimit(error: LLMHttpError): boolean {
     const message = typeof payload['error'] === 'string' ? payload['error'] : '';
     return /context (size|length|window)/i.test(message);
 }
+
+/**
+ * A decision result as a `/v1/systemone` response body: the inverse of
+ * {@link parseDecisionResponse}. A proxy that serves System One from another
+ * decision API (decision-protocols.ts) answers its callers with this.
+ */
+export function toSystemOneResponse<const Questions extends DecisionQuestions>(
+    questions: Questions,
+    result: DecisionResult<Questions>,
+): Record<string, unknown> {
+    const answers = Object.fromEntries(
+        Object.entries(questions).map(([id, question]) => {
+            const answer = (result.answers as Record<string, unknown>)[id];
+            if (question.type === 'noul') return [id, { type: 'noul', noul: answer }];
+            if (question.type === 'score') {
+                const score = answer as DecisionScoreAnswer;
+                return [id, {
+                    type: 'score',
+                    score: score.score,
+                    confidence: score.confidence,
+                    // The wire keys levels by index ("0", "1", ...).
+                    probabilities: Object.fromEntries(score.probabilities.map((p, level) => [String(level), p])),
+                    legend: Object.fromEntries(question.criteria.map((text, level) => [String(level), text])),
+                }];
+            }
+            const choice = answer as DecisionChoiceAnswer;
+            return [id, { type: 'choice', choice: choice.choice, confidence: choice.confidence, probabilities: choice.probabilities }];
+        }),
+    );
+    return {
+        ...(result.model !== null ? { model: result.model } : {}),
+        answers,
+        ...(result.usage ? { usage: result.usage.details } : {}),
+    };
+}

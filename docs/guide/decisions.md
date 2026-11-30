@@ -121,6 +121,25 @@ What each translation does (`src/decision-protocols.ts`):
 
 Probabilities from both are renormalised as for Ollama. An OpenAI `refusal` for any question rejects the whole decision (`DecisionResponseError`): a decision is never half-returned. Gemini's response names no model, so `result.model` is the requested one. Each vendor's probabilities are on its own scale: a threshold tuned on one model does not carry over to another.
 
+### Which API a server speaks
+
+`decisionApiFor(url, provider?)` is the one place that decides: `api.openai.com` speaks OpenAI's, `api.typesafe.ai` (or a `typesafe` provider) TypeSafe's, `generativelanguage.googleapis.com` (or a `google`/`gemini` provider) Gemini's, and every other server System One. The OpenAI-compatible client follows it when `decisionApi` is not set.
+
+When you only have a connection (a URL, a key, maybe its provider kind), `createDecisionClient` returns the client that speaks its API:
+
+```typescript
+import { createDecisionClient } from 'universal-llm-client';
+
+const { api, client } = createDecisionClient({ url: 'https://api.openai.com/v1', apiKey, model: 'gpt-6-luna' });
+const { answers } = await client.decide(state, questions); // api === 'openai'
+```
+
+`provider: 'ollama'` builds the Ollama client; `headers` are sent to every API but Gemini.
+
+### Serving System One from another API
+
+A proxy whose callers speak System One (a queue in front of several decision servers) can forward to any of them with `translateSystemOneRequest(api, body, model)`: it returns the path, body, extra headers and key style (`bearer` or Gemini's `x-goog-api-key`) for that API, and `reply(json)` turns the server's answer into the System One response the caller expects, validated as a client would. NInfer's extensions (`policy`, `temperature`) reach only System One servers. `toSystemOneResponse(questions, result)` is the serializer it uses: the inverse of `parseDecisionResponse`.
+
 ## Failover
 
 `decide()` uses the same router as chat: providers sharing a `priority` form a pool, and a lower tier is asked only when the tiers above failed. See [Failover](/guide/failover).
