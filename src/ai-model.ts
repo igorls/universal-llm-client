@@ -36,6 +36,7 @@ import {
     type SchemaConfig,
 } from './structured-output.js';
 import type { DecideOptions, DecisionQuestions, DecisionResult, DecisionState } from './decision.js';
+import { TYPESAFE_URL } from './decision-protocols.js';
 import type { EmbeddingInput, EmbeddingResult, EmbedOptions } from './embeddings.js';
 
 // ============================================================================
@@ -47,6 +48,7 @@ const DEFAULT_URLS: Record<string, string> = {
     openai: 'https://api.openai.com',
     llamacpp: 'http://localhost:8080',
     anthropic: 'https://api.anthropic.com',
+    typesafe: TYPESAFE_URL,
     // google and vertex build their own URLs internally
 };
 
@@ -436,6 +438,7 @@ export class AIModel {
             authPrefix: providerConfig.authPrefix,
             apiBasePath: providerConfig.apiBasePath,
             omitResponseFormat: providerConfig.omitResponseFormat,
+            ...(providerConfig.decisionApi ? { decisionApi: providerConfig.decisionApi } : {}),
         };
 
         switch (type) {
@@ -445,6 +448,10 @@ export class AIModel {
             case 'openai':
             case 'llamacpp':
                 return new OpenAICompatibleClient(clientOptions, this.auditor);
+
+            case 'typesafe':
+                // TypeSafe speaks System One only: its decisions run on the OpenAI-compatible client.
+                return new OpenAICompatibleClient({ ...clientOptions, decisionApi: 'typesafe' }, this.auditor);
 
             case 'google':
             case 'vertex':

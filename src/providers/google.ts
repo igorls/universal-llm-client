@@ -41,6 +41,22 @@ import type {
 import type { DecodedEvent } from '../stream-decoder.js';
 import type { Auditor } from '../auditor.js';
 import type { EmbeddingBatchRequest, EmbeddingBatchResponse, EmbeddingTask } from '../embeddings.js';
+import { LLMHttpError } from '../errors.js';
+import {
+    DecisionContextLimitError,
+    DecisionUnsupportedError,
+    isDecisionContextLimit,
+    type DecideOptions,
+    type DecisionQuestions,
+    type DecisionResult,
+    type DecisionState,
+} from '../decision.js';
+import {
+    GEMINI_DECISIONS_BASE,
+    GEMINI_DECISIONS_URL,
+    geminiDecisionRequest,
+    parseGeminiDecisionResponse,
+} from '../decision-protocols.js';
 
 /** Gemini's `taskType` for each embedding task. */
 const GEMINI_TASK_TYPES: Record<EmbeddingTask, string> = {
@@ -535,6 +551,37 @@ export class GoogleClient extends BaseLLMClient {
     // ========================================================================
     // Model Discovery
     // ========================================================================
+
+    /**
+     * Ask Gemini's decision model (`POST /v1beta/decisions`, e.g.
+     * `gemini-decision-1`), translated to and from System One
+     * (decision-protocols.ts). Gemini Developer API only: Vertex has no
+     * decision endpoint.
+     */
+    override async decide<const Questions extends DecisionQuestions>(
+        state: DecisionState,
+        questions: Questions,
+        options?: DecideOptions,
+    ): Promise<DecisionResult<Questions>> {
+        if (this.isVertex) throw new DecisionUnsupportedError('vertex');
+        const model = options?.model ?? this.options.model;
+        try {
+            const response = await httpRequest<unknown>(GEMINI_DECISIONS_URL, {
+                method: 'POST',
+                headers: { ...this.getHeaders(), 'x-goog-api-key': this.options.apiKey ?? '' },
+                body: geminiDecisionRequest(model, state, questions, options?.images ?? []),
+                timeout: options?.timeout ?? this.options.timeout ?? 30000,
+                ...(options?.signal ? { signal: options.signal } : {}),
+                ...(options?.fetch ? { fetch: options.fetch } : {}),
+            });
+            return parseGeminiDecisionResponse(questions, response.data, GEMINI_DECISIONS_BASE, model);
+        } catch (error) {
+            if (error instanceof LLMHttpError && isDecisionContextLimit(error)) {
+                throw new DecisionContextLimitError(error.status, error.body, error.url);
+            }
+            throw error;
+        }
+    }
 
     async getModels(): Promise<string[]> {
         const baseUrl = this.isVertex

@@ -88,7 +88,38 @@ await model.decide(state, questions, {
 |---|---|---|
 | `ollama` | `<url>/v1/systemone` | The context and batch size come from the model, not from the request. Probabilities rounded to four decimals are accepted and renormalised. `keep_alive` from `defaultParameters` is sent. |
 | `openai`, `llamacpp` | `<url>/v1/systemone`, beside the server's other routes (`apiBasePath` applies) | For servers that add the endpoint to an OpenAI-compatible API. A distribution must sum to one within `1e-6`. |
-| `anthropic`, `google`, `vertex` | None | `decide()` throws `DecisionUnsupportedError`. In a chain, the router passes the provider over. |
+| `openai` on `api.openai.com` | `https://api.openai.com/v1/decisions` | OpenAI's Decisions API (e.g. `gpt-6-luna`). `decisionApi: 'openai'` selects it on another URL (a gateway), `'systemone'` turns it off. |
+| `typesafe` | `https://api.typesafe.ai/v1/systemone` | TypeSafe System One models (Jev, e.g. `jev-latest`). Decisions only. Images are sent as `assets` with the images header. TypeSafe refuses small images (`400 Invalid image dimensions` at 256×256; 512×512 is accepted). |
+| `google` | `https://generativelanguage.googleapis.com/v1beta/decisions` | Gemini's Decisions API (`gemini-decision-1`), key in `x-goog-api-key`. |
+| `anthropic`, `vertex` | None | `decide()` throws `DecisionUnsupportedError`. In a chain, the router passes the provider over. |
+
+### One class for every vendor
+
+The same questions work against all of them. `AIModel` picks the wire format from the provider, and the answers come back in the shapes above, whatever API served them:
+
+```typescript
+const decider = new AIModel({
+  model: 'jev-latest',
+  providers: [
+    { type: 'typesafe', apiKey: process.env.TYPESAFE_API_KEY },
+    { type: 'openai', apiKey: process.env.OPENAI_API_KEY, model: 'gpt-6-luna' },
+    { type: 'google', apiKey: process.env.GEMINI_API_KEY, model: 'gemini-decision-1' },
+  ],
+});
+```
+
+What each translation does (`src/decision-protocols.ts`):
+
+| System One | OpenAI Decisions | Gemini Decisions |
+|---|---|---|
+| `state` | `input`: text, or `input_json` for an object or a list of objects | `input`: text (JSON is serialised) |
+| `noul` | `predicate`; its `criteria` are written into the instructions | `noul`, with `criteria` as `true_description` / `false_description` |
+| `choice` | `choices: [{ value, description }]` | `criteria`; a `null` description is sent as `""` |
+| `score` | `levels: [{ label }]` | `criteria` (the same list) |
+| `images` | `input_image` data URLs | `image` blocks with their MIME type |
+| answers | a list in question order, matched by `name` | already keyed by question id |
+
+Probabilities from both are renormalised as for Ollama. An OpenAI `refusal` for any question rejects the whole decision (`DecisionResponseError`): a decision is never half-returned. Gemini's response names no model, so `result.model` is the requested one. Each vendor's probabilities are on its own scale: a threshold tuned on one model does not carry over to another.
 
 ## Failover
 

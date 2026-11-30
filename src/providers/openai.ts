@@ -58,6 +58,13 @@ import {
     type DecisionResult,
     type DecisionState,
 } from '../decision.js';
+import {
+    defaultOpenAIDecisionApi,
+    openAIDecisionRequest,
+    parseOpenAIDecisionResponse,
+    TYPESAFE_IMAGES_HEADER,
+    typesafeDecisionRequest,
+} from '../decision-protocols.js';
 
 const VLLM_AUTO_TOOL_CHOICE_HINT =
     'vLLM rejected automatic tool choice. Retrying with text-level tool calling. To use native tool_calls, start vLLM with --enable-auto-tool-choice and --tool-call-parser <parser>.';
@@ -1927,29 +1934,48 @@ export class OpenAICompatibleClient extends BaseLLMClient {
     // ========================================================================
 
     /**
-     * Ask a decision model on a server that adds `/systemone` beside its
-     * OpenAI-compatible routes. `extraBody` carries the fields such a server
-     * defines beyond the protocol.
+     * Ask a decision model. A System One server adds `/systemone` beside its
+     * OpenAI-compatible routes (`extraBody` carries the fields it defines
+     * beyond the protocol); TypeSafe serves the same protocol with images as
+     * assets; OpenAI's own API serves `/decisions`, translated to and from
+     * System One (decision-protocols.ts). `extraBody` is not sent to those two.
      */
     override async decide<const Questions extends DecisionQuestions>(
         state: DecisionState,
         questions: Questions,
         options?: DecideOptions,
     ): Promise<DecisionResult<Questions>> {
+        const api = this.options.decisionApi ?? defaultOpenAIDecisionApi(this.options.url);
+        const model = options?.model ?? this.options.model;
+        const images = options?.images ?? [];
         try {
-            const response = await httpRequest<unknown>(this.buildUrl('/systemone'), {
-                method: 'POST',
-                headers: buildHeaders(this.options),
-                body: {
-                    ...options?.extraBody,
-                    model: options?.model ?? this.options.model,
-                    state,
-                    questions,
-                    ...(options?.images?.length ? { images: options.images } : {}),
-                },
-                timeout: options?.timeout ?? this.options.timeout ?? 30000,
-                ...(options?.signal ? { signal: options.signal } : {}),
-                ...(options?.fetch ? { fetch: options.fetch } : {}),
+            const request = (path: string, body: Record<string, unknown>, headers: Record<string, string> = {}) =>
+                httpRequest<unknown>(this.buildUrl(path), {
+                    method: 'POST',
+                    headers: { ...buildHeaders(this.options), ...headers },
+                    body,
+                    timeout: options?.timeout ?? this.options.timeout ?? 30000,
+                    ...(options?.signal ? { signal: options.signal } : {}),
+                    ...(options?.fetch ? { fetch: options.fetch } : {}),
+                });
+            if (api === 'openai') {
+                const response = await request('/decisions', openAIDecisionRequest(model, state, questions, images));
+                return parseOpenAIDecisionResponse(questions, response.data, this.options.url);
+            }
+            if (api === 'typesafe') {
+                const response = await request(
+                    '/systemone',
+                    typesafeDecisionRequest(model, state, questions, images),
+                    images.length ? TYPESAFE_IMAGES_HEADER : {},
+                );
+                return parseDecisionResponse(questions, response.data, this.options.url);
+            }
+            const response = await request('/systemone', {
+                ...options?.extraBody,
+                model,
+                state,
+                questions,
+                ...(images.length ? { images } : {}),
             });
             return parseDecisionResponse(questions, response.data, this.options.url);
         } catch (error) {
