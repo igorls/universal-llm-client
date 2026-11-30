@@ -7,6 +7,7 @@
 
 import type { EmbeddingPromptFormat } from './embeddings.js';
 import type { EndpointAvailability } from './endpoint-health.js';
+import type { DecisionApi } from './decision-protocols.js';
 
 // ============================================================================
 // Enums
@@ -24,6 +25,8 @@ export enum AIModelApiType {
     Vertex = 'vertex',
     LlamaCpp = 'llamacpp',
     Anthropic = 'anthropic',
+    /** TypeSafe System One models (Jev): decisions only. */
+    TypeSafe = 'typesafe',
 }
 
 // ============================================================================
@@ -63,7 +66,7 @@ export interface ModelMetadata {
 
 export interface ProviderConfig {
     /** Provider type */
-    type: AIModelApiType | 'ollama' | 'openai' | 'google' | 'vertex' | 'llamacpp' | 'anthropic';
+    type: AIModelApiType | 'ollama' | 'openai' | 'google' | 'vertex' | 'llamacpp' | 'anthropic' | 'typesafe';
     /** Provider endpoint URL (has sensible defaults per type) */
     url?: string;
     /** API key or Bearer token */
@@ -123,6 +126,13 @@ export interface ProviderConfig {
     region?: string;
     /** Google API version (default: "v1beta") */
     apiVersion?: 'v1' | 'v1beta';
+    /**
+     * The decision API `decide()` speaks on an `openai` provider: `systemone`
+     * (`POST /v1/systemone`, NInfer and other System One servers) or `openai`
+     * (OpenAI's `POST /v1/decisions`). Default: `openai` on `api.openai.com`,
+     * `systemone` elsewhere. `typesafe` and `google` providers need no setting.
+     */
+    decisionApi?: 'systemone' | 'openai';
     /**
      * Extra headers merged into requests, applied by providers that use
      * `buildHeaders` — **OpenAI-compatible and Ollama**. Google/Vertex and
@@ -302,6 +312,8 @@ export interface LLMClientOptions {
     region?: string;
     /** Google API version */
     apiVersion?: 'v1' | 'v1beta';
+    /** The decision API `decide()` speaks (see `ProviderConfig.decisionApi`). */
+    decisionApi?: DecisionApi;
     /**
      * Force the DiffusionGemma native channel protocol on/off for
      * OpenAI-compatible backends (skip_special_tokens:false + client-side

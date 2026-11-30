@@ -289,6 +289,19 @@ export {
     type ParseDecisionOptions,
 } from './decision.js';
 
+export {
+    GEMINI_DECISIONS_BASE,
+    GEMINI_DECISIONS_URL,
+    TYPESAFE_URL,
+    defaultOpenAIDecisionApi,
+    geminiDecisionRequest,
+    openAIDecisionRequest,
+    parseGeminiDecisionResponse,
+    parseOpenAIDecisionResponse,
+    typesafeDecisionRequest,
+    type DecisionApi,
+} from './decision-protocols.js';
+
 // ============================================================================
 // Structured Output
 // ============================================================================
