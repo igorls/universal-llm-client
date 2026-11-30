@@ -59,7 +59,7 @@ import {
     type DecisionState,
 } from '../decision.js';
 import {
-    defaultOpenAIDecisionApi,
+    decisionApiFor,
     openAIDecisionRequest,
     parseOpenAIDecisionResponse,
     TYPESAFE_IMAGES_HEADER,
@@ -1945,7 +1945,9 @@ export class OpenAICompatibleClient extends BaseLLMClient {
         questions: Questions,
         options?: DecideOptions,
     ): Promise<DecisionResult<Questions>> {
-        const api = this.options.decisionApi ?? defaultOpenAIDecisionApi(this.options.url);
+        // Gemini is reached through the Google client; an OpenAI-compatible client never speaks it.
+        const detected = decisionApiFor(this.options.url);
+        const api = this.options.decisionApi ?? (detected === 'gemini' ? 'systemone' : detected);
         const model = options?.model ?? this.options.model;
         const images = options?.images ?? [];
         try {

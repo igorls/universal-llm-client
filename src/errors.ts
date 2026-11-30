@@ -33,7 +33,7 @@ export class LLMHttpError extends Error {
         this.name = 'LLMHttpError';
         this.status = status;
         this.body = body;
-        this.url = url;
+        if (url !== undefined) this.url = url;
         if (headers) {
             this.headers = headers;
             const retryAfterMs = retryAfterFromHeaders(headers);

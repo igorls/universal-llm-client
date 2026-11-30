@@ -270,6 +270,7 @@ export {
     DecisionContextLimitError,
     assertDecisionQuestions,
     parseDecisionResponse,
+    toSystemOneResponse,
     isDecisionContextLimit,
     MAX_DECISION_OPTIONS,
     MAX_DECISION_LEVELS,
@@ -292,15 +293,21 @@ export {
 export {
     GEMINI_DECISIONS_BASE,
     GEMINI_DECISIONS_URL,
+    TYPESAFE_IMAGES_HEADER,
     TYPESAFE_URL,
+    decisionApiFor,
     defaultOpenAIDecisionApi,
     geminiDecisionRequest,
     openAIDecisionRequest,
     parseGeminiDecisionResponse,
     parseOpenAIDecisionResponse,
+    translateSystemOneRequest,
     typesafeDecisionRequest,
     type DecisionApi,
+    type SystemOneTranslation,
 } from './decision-protocols.js';
+
+export { createDecisionClient, type DecisionClient, type DecisionClientOptions } from './decision-client.js';
 
 // ============================================================================
 // Structured Output
