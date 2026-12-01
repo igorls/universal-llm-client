@@ -6,6 +6,7 @@
  */
 
 import { BaseLLMClient, ASSUMED_CONTEXT_LENGTH } from '../client.js';
+import { requestModel } from '../request-model.js';
 import {
     resolveThinking,
     isOpenAIReasoningModel,
@@ -1177,7 +1178,7 @@ export class OpenAICompatibleClient extends BaseLLMClient {
         await this.resolveServedModel();
 
         const body: Record<string, unknown> = {
-            model: this.options.model,
+            model: requestModel(this.options.model, options?.model, this.options.url),
             messages: this.convertMessages(messages),
             ...this.buildRequestParams(options),
         };
@@ -1381,7 +1382,7 @@ export class OpenAICompatibleClient extends BaseLLMClient {
         await this.resolveServedModel();
 
         const body: Record<string, unknown> = {
-            model: this.options.model,
+            model: requestModel(this.options.model, options?.model, this.options.url),
             messages: this.convertMessages(messages),
             stream: true,
             // Without this, OpenAI-compatible servers (vLLM, llama.cpp, LM Studio)

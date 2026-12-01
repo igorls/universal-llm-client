@@ -13,6 +13,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **`OpenAICompatibleClient` honors the per-call `ChatOptions.model`** in `chat()` and `chatStream()`, as the interface documents and the Ollama client already does; the client's own model is the default. A request with no model at all now fails before it is sent with "No model selected for <url>", instead of reaching the server and coming back as a vague HTTP 400 ("model must be a nonempty string"). `requestModel()` (`src/request-model.ts`) holds the rule.
 - `LLMHttpError` compiles under `exactOptionalPropertyTypes`: `url` is set only when given.
 
 - **Decisions across vendors (`src/decision-protocols.ts`)** — `decide()` now reaches OpenAI's Decisions API (`openai` provider on `api.openai.com`, or `decisionApi: 'openai'`), Gemini's Decisions API (`google` provider, `gemini-decision-1`) and TypeSafe (new `typesafe` provider, `https://api.typesafe.ai`, Jev). Requests are translated from the System One shape and answers back to it, so the same questions get the same answer types from any of them, and a provider list can mix them with the usual failover. TypeSafe images travel as `assets` with the images header. Exports: `DecisionApi`, `defaultOpenAIDecisionApi`, the request builders and response parsers, `GEMINI_DECISIONS_URL`, `TYPESAFE_URL`. `ProviderConfig.decisionApi` and `AIModelApiType.TypeSafe` are new. Vertex still has no decision endpoint.
