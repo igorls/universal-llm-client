@@ -11,6 +11,7 @@ import {
     applyQwenRequestDefaults,
     isQwen3ModelId,
     isQwen36PlusModelId,
+    isQwen4ModelId,
 } from '../../providers/openai.js';
 import type { LLMClientOptions } from '../../interfaces.js';
 import { AIModelApiType } from '../../interfaces.js';
@@ -37,6 +38,17 @@ describe('isQwen3ModelId / isQwen36PlusModelId', () => {
         expect(isQwen36PlusModelId('qwen3.5:cloud')).toBe(true);
         expect(isQwen36PlusModelId('qwen3:4b')).toBe(false);
         expect(isQwen36PlusModelId('Qwen/Qwen3-32B')).toBe(false);
+    });
+
+    test('isQwen4ModelId matches Qwen4 ids only', () => {
+        expect(isQwen4ModelId('Qwen4-35B-A3B')).toBe(true);
+        expect(isQwen4ModelId('qwen4-27b-nvfp4')).toBe(true);
+        expect(isQwen4ModelId('qwen4:35b')).toBe(true);
+        expect(isQwen4ModelId('Qwen/Qwen4-35B-A3B')).toBe(true);
+        expect(isQwen4ModelId('qwen3:4b')).toBe(false);
+        expect(isQwen4ModelId('qwen3.8-27b')).toBe(false);
+        expect(isQwen4ModelId('qwen42-test')).toBe(false);
+        expect(isQwen3ModelId('Qwen4-35B-A3B')).toBe(false);
     });
 });
 
@@ -207,6 +219,53 @@ describe('applyQwenRequestDefaults', () => {
         expect(body['reasoning_effort']).toBeUndefined();
     });
 
+    // Qwen4 thinks by default (effort `high`); an unpinned request runs CoT on
+    // every visitor turn. Its efforts are low/high/xhigh: `medium` is a 400.
+    test('Qwen4 thinking OFF: card instruct recipe + enable_thinking false, no effort', () => {
+        const body: Record<string, unknown> = {};
+        applyQwenRequestDefaults({ model: 'Qwen4-35B-A3B', url: VLLM_URL, body, thinking: { enabled: false } });
+        expect(body['temperature']).toBe(0.7);
+        expect(body['top_p']).toBe(0.8);
+        expect(body['top_k']).toBe(20);
+        expect(body['presence_penalty']).toBe(1.5);
+        expect(body['reasoning_effort']).toBeUndefined();
+        expect(body['chat_template_kwargs']).toEqual({ enable_thinking: false });
+    });
+
+    test('Qwen4 unset thinking defaults to enable_thinking false', () => {
+        const body: Record<string, unknown> = {};
+        applyQwenRequestDefaults({ model: 'Qwen4-35B-A3B', url: VLLM_URL, body });
+        expect((body['chat_template_kwargs'] as { enable_thinking: boolean }).enable_thinking).toBe(false);
+    });
+
+    test('Qwen4 thinking ON maps levels onto low/high/xhigh, default high', () => {
+        const cases = [
+            { level: undefined, want: 'high' },
+            { level: 'minimal', want: 'low' },
+            { level: 'low', want: 'low' },
+            { level: 'medium', want: 'high' },
+            { level: 'high', want: 'high' },
+            { level: 'xhigh', want: 'xhigh' },
+        ] as const;
+        for (const { level, want } of cases) {
+            const body: Record<string, unknown> = {};
+            applyQwenRequestDefaults({
+                model: 'Qwen4-35B-A3B',
+                url: VLLM_URL,
+                body,
+                thinking: { enabled: true, ...(level ? { level } : {}) },
+            });
+            expect(body['temperature']).toBe(1.0);
+            expect(body['presence_penalty']).toBe(0);
+            expect(body['reasoning_effort']).toBe(want);
+            expect(body['chat_template_kwargs']).toEqual({
+                enable_thinking: true,
+                preserve_thinking: true,
+                reasoning_effort: want,
+            });
+        }
+    });
+
     test('no-ops for non-Qwen models', () => {
         const body: Record<string, unknown> = {};
         applyQwenRequestDefaults({
@@ -271,6 +330,20 @@ describe('OpenAICompatibleClient qwen3.8 wire body', () => {
         await client.chat([{ role: 'user', content: 'hi' }]);
         expect(lastBody!['reasoning_effort']).toBe('medium');
         expect((lastBody!['chat_template_kwargs'] as { reasoning_effort: string }).reasoning_effort).toBe('medium');
+    });
+
+    test('Qwen4 + thinking unset → enable_thinking false on the wire', async () => {
+        const client = createClient({ model: 'Qwen4-35B-A3B' });
+        await client.chat([{ role: 'user', content: 'hi' }]);
+        expect((lastBody!['chat_template_kwargs'] as { enable_thinking: boolean }).enable_thinking).toBe(false);
+        expect(lastBody!['temperature']).toBe(0.7);
+        expect(lastBody!['reasoning_effort']).toBeUndefined();
+    });
+
+    test('Qwen4 + thinking medium → reasoning_effort high (Qwen4 has no medium)', async () => {
+        const client = createClient({ model: 'Qwen4-35B-A3B', thinking: 'medium' });
+        await client.chat([{ role: 'user', content: 'hi' }]);
+        expect(lastBody!['reasoning_effort']).toBe('high');
     });
 
     test('caller defaultParameters win over family defaults', async () => {

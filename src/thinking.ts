@@ -67,6 +67,24 @@ export function qwenReasoningEffort(level: string | undefined): 'low' | 'medium'
 }
 
 /**
+ * Qwen4 official `reasoning_effort` values: `high` (default) / `xhigh` / `low`
+ * (plus `off`, which is what `enable_thinking: false` means). There is no
+ * `medium`: the served template rejects it. Aliases: `minimal` → `low`,
+ * `medium` → `high`, anything unknown → the card default `high`.
+ */
+export function qwen4ReasoningEffort(level: string | undefined): 'low' | 'high' | 'xhigh' {
+    switch (level) {
+        case 'minimal':
+        case 'low':
+            return 'low';
+        case 'xhigh':
+            return 'xhigh';
+        default:
+            return 'high';
+    }
+}
+
+/**
  * Hosted, OpenAI-*compatible* gateways that validate the request body strictly
  * and reject unknown fields with HTTP 400 — just like official OpenAI. The
  * `chat_template_kwargs` knob (below) is a self-hosted vLLM/SGLang extension and

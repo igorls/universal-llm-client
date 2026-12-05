@@ -13,6 +13,7 @@ import {
     supportsChatTemplateKwargs,
     isStrictOpenAICompatHost,
     qwenReasoningEffort,
+    qwen4ReasoningEffort,
     isOllamaEndpoint,
 } from '../thinking.js';
 import { httpRequest, httpStream, parseSSE, buildHeaders } from '../http.js';
@@ -282,6 +283,16 @@ export function isQwen36PlusModelId(model: string): boolean {
 }
 
 /**
+ * True for Qwen4 family ids (`Qwen4-35B-A3B`, `qwen4-27b-nvfp4`, `qwen4:35b`).
+ * Qwen4 is natively multimodal and shares the Qwen3.8 sampling card, but its
+ * thinking defaults ON at effort `high` and its efforts are low/high/xhigh
+ * (no `medium`; the served template rejects it).
+ */
+export function isQwen4ModelId(model: string): boolean {
+    return /qwen[-_]?4(?!\d)/i.test(model);
+}
+
+/**
  * True for the reserved request name `default`, which NInfer accepts for
  * whichever model the server loaded. The name says nothing about the model
  * family, so family rules must key off the id the server reports instead.
@@ -384,12 +395,15 @@ export function applyQwenRequestDefaults(input: {
     readonly body: Record<string, unknown>;
     readonly thinking?: { readonly enabled: boolean; readonly level?: string };
 }): void {
-    if (!isQwen3ModelId(input.model)) return;
+    const qwen4 = isQwen4ModelId(input.model);
+    if (!qwen4 && !isQwen3ModelId(input.model)) return;
     if (isCerebrasEndpoint(input.url)) return;
 
     const { body, thinking } = input;
     const thinkingOn = thinking?.enabled === true;
-    const plus = isQwen36PlusModelId(input.model);
+    // Qwen4 follows the 3.6+ card (same sampling, preserve_thinking, effort knob).
+    const plus = qwen4 || isQwen36PlusModelId(input.model);
+    const effort = qwen4 ? qwen4ReasoningEffort : qwenReasoningEffort;
 
     if (thinkingOn) {
         if (body['temperature'] === undefined) body['temperature'] = plus ? 1.0 : 0.6;
@@ -418,12 +432,14 @@ export function applyQwenRequestDefaults(input: {
         if (plus && thinkingOn && kwargs['preserve_thinking'] === undefined) {
             kwargs['preserve_thinking'] = true;
         }
-        // Qwen3.8 effort is a separate template knob. Official values are
-        // low/medium/xhigh; omit when thinking is off on vLLM (rejects `none`).
+        // Qwen3.8/4 effort is a separate template knob. Official values are
+        // low/medium/xhigh (3.8) and low/high/xhigh (4); omit when thinking
+        // is off on vLLM (rejects `none`; NInfer rejects `off` beside
+        // enable_thinking).
         // Ollama /v1 is the opposite: `none` is the off switch.
         if (plus && kwargs['reasoning_effort'] === undefined) {
             if (thinkingOn) {
-                kwargs['reasoning_effort'] = qwenReasoningEffort(thinking?.level);
+                kwargs['reasoning_effort'] = effort(thinking?.level);
             } else if (isOllamaEndpoint(input.url)) {
                 kwargs['reasoning_effort'] = 'none';
             }
@@ -433,7 +449,7 @@ export function applyQwenRequestDefaults(input: {
 
     if (plus && body['reasoning_effort'] === undefined) {
         if (thinkingOn) {
-            body['reasoning_effort'] = qwenReasoningEffort(thinking?.level);
+            body['reasoning_effort'] = effort(thinking?.level);
         } else if (isOllamaEndpoint(input.url)) {
             body['reasoning_effort'] = 'none';
         }

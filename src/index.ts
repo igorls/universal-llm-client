@@ -19,6 +19,7 @@ export {
     applyGemmaDualModeRequestDefaults,
     isQwen3ModelId,
     isQwen36PlusModelId,
+    isQwen4ModelId,
     isServedModelAlias,
     applyQwenRequestDefaults,
 } from './providers/openai.js';
