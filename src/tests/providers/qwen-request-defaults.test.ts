@@ -9,6 +9,7 @@ import { describe, test, expect, mock, beforeEach, afterEach } from 'bun:test';
 import {
     OpenAICompatibleClient,
     applyQwenRequestDefaults,
+    inferOpenAICompatCapabilities,
     isQwen3ModelId,
     isQwen36PlusModelId,
     isQwen4ModelId,
@@ -49,6 +50,13 @@ describe('isQwen3ModelId / isQwen36PlusModelId', () => {
         expect(isQwen4ModelId('qwen3.8-27b')).toBe(false);
         expect(isQwen4ModelId('qwen42-test')).toBe(false);
         expect(isQwen3ModelId('Qwen4-35B-A3B')).toBe(false);
+    });
+
+    test('inferOpenAICompatCapabilities includes vision for Qwen4 and Qwen3.5+ but not Qwen3 text', () => {
+        expect(inferOpenAICompatCapabilities('Qwen4-35B-A3B')).toContain('vision');
+        expect(inferOpenAICompatCapabilities('qwen4-35b-a3b')).toContain('vision');
+        expect(inferOpenAICompatCapabilities('qwen3.8-27b')).toContain('vision');
+        expect(inferOpenAICompatCapabilities('qwen3:8b')).not.toContain('vision');
     });
 });
 
