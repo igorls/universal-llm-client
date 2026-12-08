@@ -2774,4 +2774,72 @@ describe('OpenAICompatibleClient output token parameter', () => {
         expect(overrideCalls[0]!.body!['max_completion_tokens']).toBe(256);
         expect(overrideCalls[0]!.body!['max_tokens']).toBeUndefined();
     });
+
+    test('chatStream emits text_reset on orphan </think> when decoding tool turns and returns clean content', async () => {
+        const originalFetch = globalThis.fetch;
+        globalThis.fetch = mock(async (input: string | URL | Request) => {
+            if (String(input).includes('/models')) {
+                return new Response(JSON.stringify({ object: 'list', data: [] }), {
+                    status: 200,
+                    headers: { 'Content-Type': 'application/json' },
+                });
+            }
+            const sse = [
+                'data: {"choices":[{"delta":{"content":"A similar task already exists. Keep it short."}}]}',
+                'data: {"choices":[{"delta":{"content":"</think>"}}]}',
+                'data: {"choices":[{"delta":{"content":"Perfeito, Mel!"}}]}',
+                'data: {"choices":[{"delta":{},"finish_reason":"stop"}]}',
+                'data: [DONE]',
+            ].join('\n\n') + '\n\n';
+            return new Response(sse, {
+                status: 200,
+                headers: { 'Content-Type': 'text/event-stream' },
+            });
+        }) as unknown as typeof fetch;
+
+        try {
+            const client = createClient({ url: 'http://localhost:8010/v1', model: 'Qwen4-35B-A3B' });
+            const events: DecodedEvent[] = [];
+            const gen = client.chatStream([{ role: 'user', content: 'Ok. Aguardo' }], {
+                tools: [
+                    {
+                        type: 'function',
+                        function: {
+                            name: 'kb_search',
+                            description: 'Search KB',
+                            parameters: { type: 'object', properties: {} },
+                        },
+                    },
+                ],
+            });
+            let next = await gen.next();
+            while (!next.done) {
+                events.push(next.value);
+                next = await gen.next();
+            }
+            const result = next.value;
+            expect(result?.message.content).toBe('Perfeito, Mel!');
+            expect(result?.reasoning).toBe('A similar task already exists. Keep it short.');
+            expect(events).toContainEqual({
+                type: 'text_reset',
+                reason: 'orphan_reasoning_closer',
+                reclassifiedThinking: 'A similar task already exists. Keep it short.',
+            });
+
+            let renderedText = '';
+            let renderedThinking = '';
+            for (const event of events) {
+                if (event.type === 'text') renderedText += event.content;
+                else if (event.type === 'thinking') renderedThinking += event.content;
+                else if (event.type === 'text_reset') {
+                    renderedText = '';
+                    if (event.reclassifiedThinking) renderedThinking += event.reclassifiedThinking;
+                }
+            }
+            expect(renderedText).toBe('Perfeito, Mel!');
+            expect(renderedThinking).toBe('A similar task already exists. Keep it short.');
+        } finally {
+            globalThis.fetch = originalFetch;
+        }
+    });
 });

@@ -30,6 +30,7 @@ import { gemmaArgsToJson, parseGemmaToolCallBody } from './gemma-diffusion.js';
  */
 export type DecodedEvent =
     | { type: 'text'; content: string }
+    | { type: 'text_reset'; reason: 'orphan_reasoning_closer'; reclassifiedThinking?: string }
     | { type: 'thinking'; content: string }
     | { type: 'progress'; content: string }
     | { type: 'tool_call'; calls: LLMToolCall[] }
@@ -64,6 +65,12 @@ export interface StreamDecoder {
     pushReasoning?(content: string): void;
     /** Feed structured tool calls from the provider API response, if supported */
     pushToolCalls?(calls: LLMToolCall[]): void;
+    /**
+     * Discard previously emitted visible text (e.g. when an upstream decoder
+     * encountered an orphan `</think>` closer and reclassified prior text as
+     * reasoning), if supported.
+     */
+    pushTextReset?(reason: 'orphan_reasoning_closer', reclassifiedThinking?: string): void;
 }
 
 // ============================================================================
@@ -617,28 +624,36 @@ export class StandardChatDecoder implements StreamDecoder {
 
     /**
      * Handle a lone closing think/progress tag with no matching open.
-     * R1 / Poolside / Laguna often end reasoning with `</think>` only.
+     * R1 / Poolside / Laguna / Qwen often end reasoning with `</think>` only.
      * Reclassify accumulated visible text + pending buffer as reasoning so
-     * subsequent tokens become the answer. Note: text events already
-     * yielded to the consumer stay as-is; Canvas seals re-parse raw text.
+     * subsequent tokens become the answer, and emit `text_reset` when visible
+     * text had already been yielded so live consumers can drop it and move
+     * `reclassifiedThinking` into their reasoning view.
      */
     private handleOrphanCloser(kind: CloserKind): void {
         if (kind === 'orphan-think-close') {
-            // Flush pending text into the reasoning channel (not visible text).
+            // Move already-committed visible text into reasoning FIRST so
+            // reasoning preserves chronological order (`prior` before any
+            // buffered `pendingText`).
+            if (this.content) {
+                const prior = this.content;
+                this.content = '';
+                this.reasoning = this.reasoning ? `${this.reasoning}${prior}` : prior;
+                // Emit `text_reset` rather than a duplicate `thinking` event so
+                // legacy consumers that ignore `text_reset` do not duplicate
+                // already-shown text, while reset-aware consumers drop the text
+                // buffer and fold `reclassifiedThinking` into their thinking view.
+                this.callback({
+                    type: 'text_reset',
+                    reason: 'orphan_reasoning_closer',
+                    reclassifiedThinking: prior,
+                });
+            }
+            // Flush buffered (not-yet-emitted) pending text into reasoning.
             if (this.pendingText) {
                 const pending = this.pendingText;
                 this.pendingText = '';
                 this.emitReasoningText(pending);
-            }
-            // Move already-committed content into reasoning for getCleanContent().
-            if (this.content) {
-                const prior = this.content;
-                this.content = '';
-                // Prefer a single reasoning accumulation without re-emitting
-                // prior content as a new thinking event (would duplicate UI
-                // when the monologue was already streamed as text). Final
-                // getReasoning() still needs the text for non-stream consumers.
-                this.reasoning = this.reasoning ? `${this.reasoning}${prior}` : prior;
             }
             return;
         }
@@ -728,6 +743,31 @@ export class StandardChatDecoder implements StreamDecoder {
     /** Feed structured tool calls from the provider API response */
     pushToolCalls(calls: LLMToolCall[]): void {
         this.callback({ type: 'tool_call', calls });
+    }
+
+    /**
+     * Discard accumulated visible text when an upstream decoder reclassifies
+     * already-emitted text as reasoning (orphan `</think>`). Preserves any
+     * previously accumulated reasoning and forwards `text_reset` downstream.
+     */
+    pushTextReset(reason: 'orphan_reasoning_closer', reclassifiedThinking?: string): void {
+        const prior = reclassifiedThinking ?? (this.content + this.pendingText || undefined);
+        this.content = '';
+        this.pendingText = '';
+        this.tagBuffer = '';
+        if (prior) {
+            const cleaned = prior
+                .replace(/<\/?(?:think|thinking)(?:\s[^>]*)?>/gi, '')
+                .replace(/<\/?(?:redacted_reasoning)(?:\s[^>]*)?>/gi, '');
+            if (cleaned) {
+                this.reasoning = this.reasoning ? `${this.reasoning}${cleaned}` : cleaned;
+            }
+        }
+        this.callback({
+            type: 'text_reset',
+            reason,
+            ...(prior ? { reclassifiedThinking: prior } : {}),
+        });
     }
 
     flush(): void {
@@ -870,7 +910,7 @@ export class InterleavedReasoningDecoder implements StreamDecoder {
                 continue;
             }
 
-            // Orphan closing think tag (R1 / Poolside / Laguna) — reclassify
+            // Orphan closing think tag (R1 / Poolside / Laguna / Qwen) — reclassify
             // prior text as reasoning and drop the closer so it never reaches UI.
             // Only when there is NO matching opener in the buffer (paired tags
             // are handled below via inThink).
@@ -880,6 +920,16 @@ export class InterleavedReasoningDecoder implements StreamDecoder {
                 const before = this.buffer.slice(0, idx);
                 if (!/<think(?:ing)?(?:\s[^>]*)?>/i.test(before)) {
                     const after = this.buffer.slice(idx + orphanClose[0].length);
+                    if (this.content) {
+                        const prior = this.content;
+                        this.content = '';
+                        this.reasoning += prior;
+                        this.callback({
+                            type: 'text_reset',
+                            reason: 'orphan_reasoning_closer',
+                            reclassifiedThinking: prior,
+                        });
+                    }
                     if (before) {
                         this.reasoning += before;
                         this.callback({ type: 'thinking', content: before });

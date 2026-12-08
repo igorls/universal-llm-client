@@ -293,7 +293,7 @@ describe('StandardChatDecoder — reasoning tags + DiffusionGemma native protoco
         expect(decoder.getCleanContent()).toBe('Correct.');
     });
 
-    it('handles orphan </think> (Poolside/R1) without leaking the closer into text', () => {
+    it('handles orphan </think> (Poolside/R1) without leaking the closer into text and emits text_reset', () => {
         const events: DecodedEvent[] = [];
         const decoder = new StandardChatDecoder(e => events.push(e));
         decoder.push('The user said hey - keep it brief.</think>Hey Igor. What\'s on your mind?');
@@ -303,6 +303,75 @@ describe('StandardChatDecoder — reasoning tags + DiffusionGemma native protoco
         const text = events.filter(e => e.type === 'text').map(e => e.content).join('');
         expect(text).not.toContain('</think>');
         expect(text).toContain('Hey Igor');
+        const resets = events.filter((e): e is Extract<DecodedEvent, { type: 'text_reset' }> => e.type === 'text_reset');
+        expect(resets).toEqual([
+            {
+                type: 'text_reset',
+                reason: 'orphan_reasoning_closer',
+                reclassifiedThinking: 'The user said hey - keep it brief.',
+            },
+        ]);
+        // Replaying the event stream with text_reset yields ONLY the post-closer answer.
+        let renderedText = '';
+        let renderedThinking = '';
+        for (const e of events) {
+            if (e.type === 'text') renderedText += e.content;
+            else if (e.type === 'thinking') renderedThinking += e.content;
+            else if (e.type === 'text_reset') {
+                renderedText = '';
+                if (e.reclassifiedThinking) renderedThinking += e.reclassifiedThinking;
+            }
+        }
+        expect(renderedText).toBe("Hey Igor. What's on your mind?");
+        expect(renderedThinking).toBe('The user said hey - keep it brief.');
+    });
+
+    it('preserves chronological order when pendingText precedes orphan </think>', () => {
+        const events: DecodedEvent[] = [];
+        const decoder = new StandardChatDecoder(e => events.push(e), {
+            knownToolNames: new Set(['search']),
+        });
+        // "cal" stays buffered in pendingText as a prefix of "call:" until </think> arrives.
+        decoder.push('I should cal');
+        decoder.push('</think>Done.');
+        decoder.flush();
+        expect(decoder.getReasoning()).toBe('I should cal');
+        expect(decoder.getCleanContent()).toBe('Done.');
+        let renderedText = '';
+        let renderedThinking = '';
+        for (const e of events) {
+            if (e.type === 'text') renderedText += e.content;
+            else if (e.type === 'thinking') renderedThinking += e.content;
+            else if (e.type === 'text_reset') {
+                renderedText = '';
+                if (e.reclassifiedThinking) renderedThinking += e.reclassifiedThinking;
+            }
+        }
+        expect(renderedText).toBe('Done.');
+        expect(renderedThinking).toBe('I should cal');
+    });
+
+    it('does not emit a spurious text_reset when orphan </think> arrives before any visible text', () => {
+        const events: DecodedEvent[] = [];
+        const decoder = new StandardChatDecoder(e => events.push(e));
+        decoder.push('</think>Answer only.');
+        decoder.flush();
+        expect(decoder.getCleanContent()).toBe('Answer only.');
+        expect(decoder.getReasoning()).toBeUndefined();
+        expect(events.some(e => e.type === 'text_reset')).toBe(false);
+    });
+
+    it('pushTextReset clears visible text, folds reclassifiedThinking into reasoning, and forwards text_reset', () => {
+        const events: DecodedEvent[] = [];
+        const decoder = new StandardChatDecoder(e => events.push(e));
+        decoder.pushReasoning('First thought. ');
+        decoder.push('Second thought.');
+        decoder.pushTextReset('orphan_reasoning_closer', 'Second thought.');
+        decoder.push('Final answer.');
+        decoder.flush();
+        expect(decoder.getCleanContent()).toBe('Final answer.');
+        expect(decoder.getReasoning()).toBe('First thought. Second thought.');
+        expect(events.some(e => e.type === 'text_reset' && e.reclassifiedThinking === 'Second thought.')).toBe(true);
     });
 
     it('handles orphan </think> split across chunks', () => {
@@ -468,6 +537,31 @@ describe('InterleavedReasoningDecoder', () => {
 
         expect(decoder.getReasoning()).toBe('First thoughtSecond thought');
         expect(decoder.getCleanContent()).toBe('TextMore text');
+    });
+
+    it('reclassifies already-committed text on split-chunk orphan </think> and emits text_reset', () => {
+        const events: DecodedEvent[] = [];
+        const decoder = new InterleavedReasoningDecoder(e => events.push(e));
+
+        decoder.push('Plan before closer. ');
+        decoder.push('More plan</th');
+        decoder.push('ink>Final answer.');
+        decoder.flush();
+
+        expect(decoder.getReasoning()).toBe('Plan before closer. More plan');
+        expect(decoder.getCleanContent()).toBe('Final answer.');
+        let renderedText = '';
+        let renderedThinking = '';
+        for (const e of events) {
+            if (e.type === 'text') renderedText += e.content;
+            else if (e.type === 'thinking') renderedThinking += e.content;
+            else if (e.type === 'text_reset') {
+                renderedText = '';
+                if (e.reclassifiedThinking) renderedThinking += e.reclassifiedThinking;
+            }
+        }
+        expect(renderedText).toBe('Final answer.');
+        expect(renderedThinking).toBe('Plan before closer. More plan');
     });
 });
 
