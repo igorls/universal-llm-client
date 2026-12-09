@@ -274,6 +274,66 @@ describe('OpenAI-compatible /embeddings', () => {
 
         await expect(client.embedArray(['a', 'b'])).rejects.toThrow(/missing vectors/);
     });
+
+    /** A server with a window of `limit` characters that refuses longer inputs the way NInfer does. */
+    const windowOf = (limit: number) => (call: Captured) => {
+        const inputs = ([] as string[]).concat(call.body.input as string | string[]);
+        if (inputs.some(text => text.length > limit)) {
+            return json(
+                {
+                    error: {
+                        message: 'embedding input is longer than the window',
+                        type: 'invalid_request_error',
+                        param: 'input',
+                        code: 'context_length_exceeded',
+                    },
+                },
+                400,
+            );
+        }
+        return json({ data: inputs.map((_, index) => ({ index, embedding: [index + 1] })) });
+    };
+
+    test('an input refused as too long is cut and the batch sent again, the rest unchanged', async () => {
+        serve(windowOf(700));
+        const client = new OpenAICompatibleClient(options(AIModelApiType.OpenAI, { url: 'http://embed.test/v1' }));
+
+        const result = await client.embedMany(['short', 'x'.repeat(1000)]);
+
+        expect(result.embeddings).toEqual([[1], [2]]);
+        expect(calls).toHaveLength(2);
+        expect(calls[1]!.body.input).toEqual(['short', 'x'.repeat(650)]);
+    });
+
+    test('a refusal without a body that says why is also taken for length', async () => {
+        serve(call =>
+            (call.body.input as string).length > 300 ? new Response('too large', { status: 413 }) : json({ data: [{ embedding: [1] }] }),
+        );
+        const client = new OpenAICompatibleClient(options(AIModelApiType.OpenAI, { url: 'http://embed.test/v1' }));
+
+        expect(await client.embed('y'.repeat(1000))).toEqual([1]);
+        expect(calls.map(call => (call.body.input as string).length)).toEqual([1000, 650, 422, 274]);
+    });
+
+    test('the cut is tried three times at most', async () => {
+        serve(windowOf(10));
+        const client = new OpenAICompatibleClient(options(AIModelApiType.OpenAI, { url: 'http://embed.test/v1' }));
+
+        await expect(client.embedMany(['z'.repeat(5000)])).rejects.toThrow(/400/);
+        expect(calls).toHaveLength(4);
+    });
+
+    test('a refusal that names another field, or a call that forbids truncation, is not retried', async () => {
+        serve(() => json({ error: { message: 'dimensions is not supported', param: 'dimensions' } }, 400));
+        const client = new OpenAICompatibleClient(options(AIModelApiType.OpenAI, { url: 'http://embed.test/v1' }));
+        await expect(client.embedMany(['w'.repeat(1000)], { dimensions: 8 })).rejects.toThrow(/400/);
+        expect(calls).toHaveLength(1);
+
+        calls = [];
+        serve(windowOf(700));
+        await expect(client.embedMany(['w'.repeat(1000)], { truncate: false })).rejects.toThrow(/400/);
+        expect(calls).toHaveLength(1);
+    });
 });
 
 describe('AIModel.embedMany', () => {

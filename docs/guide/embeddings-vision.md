@@ -43,7 +43,7 @@ const docs = await embedder.embedMany(
 | `promptFormat` | A format for this call, by name or value. Overrides the provider's `embeddingPromptFormat` |
 | `dimensions` | Output size. Sent where the protocol accepts it; a longer vector is cut to this size and re-normalized (meaningful only for Matryoshka-trained models) |
 | `batchSize` | Inputs per request. Default: 32 (Ollama), 128 (OpenAI Chat Completions servers), 100 (Gemini) |
-| `truncate` | Ollama only: let the server truncate long inputs. Default `true` |
+| `truncate` | Cut inputs longer than the model's window instead of failing. Ollama truncates them itself. An OpenAI-compatible server that refuses them (400 or 413, naming no field other than `input`) gets the batch again with every input cut to about two thirds of the longest, up to three times. Default `true` |
 | `keepAlive` | Ollama only: `keep_alive` for the embedding model |
 
 Retrieval models embed a query and the documents it searches differently. A prompt format turns the task into the model's input, using the templates its model card publishes. The library never picks one from the model name: declare it, because the format is part of the vector space and vectors embedded with different formats do not compare. `EMBEDDING_PROMPT_FORMATS` holds the built-in formats (`none`, `embeddinggemma`, `qwen3-embedding`, `nomic`, `e5`, `mxbai`); any `{ id, templates }` object works too.

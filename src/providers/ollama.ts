@@ -45,10 +45,7 @@ import type {
 } from '../interfaces.js';
 import type { DecodedEvent } from '../stream-decoder.js';
 import type { Auditor } from '../auditor.js';
-import type { EmbeddingBatchRequest, EmbeddingBatchResponse } from '../embeddings.js';
-
-/** Shortest input an overflow retry cuts to. */
-const MIN_RETRY_CHARS = 128;
+import { shortenForOverflowRetry, type EmbeddingBatchRequest, type EmbeddingBatchResponse } from '../embeddings.js';
 
 /** Ollama's refusal for an embedding input longer than the model's window. */
 function isContextOverflow(body: string): boolean {
@@ -467,11 +464,8 @@ export class OllamaClient extends BaseLLMClient {
             return await this.postEmbed(request, request.texts);
         } catch (error) {
             if (error instanceof LLMHttpError && isContextOverflow(error.body)) {
-                const longest = Math.max(...request.texts.map(text => text.length));
-                const budget = Math.max(MIN_RETRY_CHARS, Math.floor(longest * 0.65));
-                if (budget < longest) {
-                    return this.postEmbed(request, request.texts.map(text => text.slice(0, budget)));
-                }
+                const shorter = shortenForOverflowRetry(request.texts);
+                if (shorter) return this.postEmbed(request, shorter);
             }
             if (error instanceof LLMHttpError && (error.status === 404 || error.status === 405)) {
                 if (!(await this.hasModel())) throw error;

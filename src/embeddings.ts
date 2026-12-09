@@ -111,7 +111,12 @@ export interface EmbedOptions {
     dimensions?: number;
     /** Inputs per HTTP request. Default: the protocol's own limit. */
     batchSize?: number;
-    /** Let the server truncate inputs longer than the model's window (Ollama). Default: true. */
+    /**
+     * Cut inputs longer than the model's window instead of failing the call.
+     * Ollama truncates them itself. An OpenAI-compatible server that refuses
+     * them (NInfer, vLLM, OpenAI) gets them cut to about two thirds of the
+     * longest and sent again, up to three times. Default: true.
+     */
     truncate?: boolean;
     /** Ollama `keep_alive` for the embedding model. */
     keepAlive?: string | number;
@@ -150,6 +155,22 @@ export interface EmbeddingBatchRequest {
     truncate: boolean;
     keepAlive?: string | number;
     signal?: AbortSignal;
+}
+
+/** Shortest input an overflow retry cuts to. */
+export const MIN_OVERFLOW_RETRY_CHARS = 128;
+
+/**
+ * The inputs to send again after a server refused them as longer than the
+ * model's window: every input is cut to about two thirds of the longest, so
+ * shorter inputs go unchanged. Null when no input would get shorter.
+ */
+export function shortenForOverflowRetry(texts: readonly string[]): string[] | null {
+    let longest = 0;
+    for (const text of texts) longest = Math.max(longest, text.length);
+    const budget = Math.max(MIN_OVERFLOW_RETRY_CHARS, Math.floor(longest * 0.65));
+    if (budget >= longest) return null;
+    return texts.map(text => (text.length > budget ? text.slice(0, budget) : text));
 }
 
 /** Normalize `string | EmbeddingInput` arrays to inputs. */

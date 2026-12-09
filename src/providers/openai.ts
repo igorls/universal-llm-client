@@ -39,7 +39,7 @@ import type {
 } from '../interfaces.js';
 import type { DecodedEvent, StreamDecoder } from '../stream-decoder.js';
 import type { Auditor } from '../auditor.js';
-import type { EmbeddingBatchRequest, EmbeddingBatchResponse } from '../embeddings.js';
+import { shortenForOverflowRetry, type EmbeddingBatchRequest, type EmbeddingBatchResponse } from '../embeddings.js';
 import { gemmaArgsToJson, isGemmaDiffusionModel, parseGemmaDiffusionOutput } from '../gemma-diffusion.js';
 import { extractGemmaThoughtChannels, stripGemmaChannelMarkers } from '../gemma-channel.js';
 import { StreamLoopGuard } from '../stream-guard.js';
@@ -632,6 +632,26 @@ const SERVERS_WITHOUT_REPETITION_PENALTY: ReadonlySet<string> = new Set(['ninfer
 
 /** Endpoints that answered a `repetition_penalty` with a 400, learned once and remembered. */
 const ENDPOINTS_WITHOUT_REPETITION_PENALTY = new Set<string>();
+
+/** Times an embedding batch refused as too long is cut and sent again. */
+const EMBEDDING_OVERFLOW_RETRIES = 3;
+
+/**
+ * Whether an embeddings error can be an input longer than the model's window:
+ * a 400 or 413 whose error names no field, or names `input`. Servers word the
+ * refusal differently, so the wording is not read.
+ */
+function mayBeLengthRefusal(error: unknown): boolean {
+    if (!(error instanceof LLMHttpError) || (error.status !== 400 && error.status !== 413)) return false;
+    let param: unknown;
+    try {
+        const parsed = JSON.parse(error.body) as { param?: unknown; error?: { param?: unknown } };
+        param = parsed?.error?.param ?? parsed?.param;
+    } catch {
+        return true;
+    }
+    return typeof param !== 'string' || param === '' || param === 'input';
+}
 
 /**
  * False when the endpoint identified itself as, or already proved to be, a
@@ -1903,8 +1923,31 @@ export class OpenAICompatibleClient extends BaseLLMClient {
      * form every compatible server accepts. Vectors are put back in input order
      * by their `index`. `dimensions` is sent only when asked for: servers that
      * do not know the field may reject it.
+     *
+     * These servers refuse an input longer than the model's window (NInfer,
+     * vLLM and OpenAI answer 400, some gateways 413) where Ollama would cut
+     * it. When the call allows truncation, the batch is sent again with every
+     * input cut to about two thirds of the longest, up to three times, so one
+     * long input does not cost the rest of the batch. A refusal that names a
+     * field other than `input` is not about length and is thrown at once.
      */
     protected override async requestEmbeddings(request: EmbeddingBatchRequest): Promise<EmbeddingBatchResponse> {
+        let texts = request.texts;
+        for (let retry = 0; ; retry++) {
+            try {
+                return await this.postEmbeddings(request, texts);
+            } catch (error) {
+                const shorter =
+                    request.truncate && retry < EMBEDDING_OVERFLOW_RETRIES && mayBeLengthRefusal(error)
+                        ? shortenForOverflowRetry(texts)
+                        : null;
+                if (!shorter) throw error;
+                texts = shorter;
+            }
+        }
+    }
+
+    private async postEmbeddings(request: EmbeddingBatchRequest, texts: string[]): Promise<EmbeddingBatchResponse> {
         const response = await httpRequest<{
             model?: string;
             data?: Array<{ index?: number; embedding?: number[] }>;
@@ -1914,7 +1957,7 @@ export class OpenAICompatibleClient extends BaseLLMClient {
             headers: buildHeaders(this.options),
             body: {
                 model: this.options.model,
-                input: request.texts.length === 1 ? request.texts[0] : request.texts,
+                input: texts.length === 1 ? texts[0] : texts,
                 encoding_format: 'float',
                 ...(request.dimensions ? { dimensions: request.dimensions } : {}),
             },

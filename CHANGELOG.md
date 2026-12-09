@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- **OpenAI-compatible embeddings survive an over-long input** — `OpenAICompatibleClient.embedMany()` no longer loses a whole batch when the server refuses one input as longer than the model's window (NInfer, vLLM and OpenAI answer 400; some gateways 413). With `truncate` (the default), the batch is sent again with every input cut to about two thirds of the longest, up to three times; a refusal that names a field other than `input`, or a call with `truncate: false`, is thrown as before. The Ollama client shares the same cut (`shortenForOverflowRetry`).
+
 ## [4.8.1] - 2026-12-09
 
 ### Fixed
