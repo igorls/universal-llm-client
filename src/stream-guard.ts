@@ -56,13 +56,28 @@ export interface StreamLoopGuardOptions {
 }
 
 export interface LoopDetection {
-    readonly reason: 'repetition' | 'paragraph_loop' | 'cycle_loop' | 'max_chars';
+    readonly reason: 'repetition' | 'paragraph_loop' | 'cycle_loop' | 'counting_loop' | 'max_chars';
     /** The repeating pattern (trimmed preview) when repetition was detected. */
     readonly pattern?: string;
     readonly repeats?: number;
     /** Units in the repeating cycle: 1 for a plain run, k for a k-unit cycle. */
     readonly period?: number;
     readonly totalChars: number;
+}
+
+/** Thresholds for digit-normalized counting-loop detection (e.g. step: 1..1050, waitMs: 30000..13140000). */
+const COUNTING_LOOP_MIN_RUN_REPEATS = 10;
+const COUNTING_LOOP_MIN_CYCLE_REPEATS = 8;
+const COUNTING_LOOP_MIN_SPAN = 600;
+const COUNTING_LOOP_MIN_CYCLE_SPAN = 800;
+
+/**
+ * Only treat digit-normalized repeats as a counting loop when the repeating
+ * block carries structured markup (tool-call XML tags or JSON objects) so
+ * ordinary numbered prose or templates never false-positive.
+ */
+function hasStructuredCountingMarkup(text: string): boolean {
+    return (text.includes('<') && text.includes('>')) || (text.includes('{') && text.includes('}'));
 }
 
 /**
@@ -167,6 +182,32 @@ export class StreamLoopGuard {
                     totalChars: this.totalChars,
                 };
             }
+
+            // Level 4: counting loops whose only changing token is an incrementing
+            // number (e.g. `step: 1, 2, 3, ..., 1050` or `waitMs: 30000, 60000, ...`).
+            // Higher repeat + span floors keep legitimate numbered lists untouched.
+            const normalized = units.map((u) => u.text.replace(/\d+/g, '#'));
+            const countingCycle = findTrailingCycle(normalized, {
+                maxCyclePeriod: this.maxCyclePeriod,
+                minCycleRepeats: Math.max(this.minCycleRepeats, COUNTING_LOOP_MIN_CYCLE_REPEATS),
+                minRunRepeats: Math.max(this.minParagraphRepeats, COUNTING_LOOP_MIN_RUN_REPEATS),
+                minLoopSpan: Math.max(this.minLoopSpan, COUNTING_LOOP_MIN_CYCLE_SPAN),
+            });
+            if (
+                countingCycle &&
+                countingCycle.spanChars >=
+                    (countingCycle.period === 1 ? COUNTING_LOOP_MIN_SPAN : COUNTING_LOOP_MIN_CYCLE_SPAN) &&
+                countingCycle.block.some((u) => u.includes('#')) &&
+                hasStructuredCountingMarkup(countingCycle.block.join('\n'))
+            ) {
+                return {
+                    reason: 'counting_loop',
+                    pattern: units[countingCycle.startIndex]?.text.slice(0, 40) ?? countingCycle.block[0]!.slice(0, 40),
+                    repeats: countingCycle.repeats,
+                    period: countingCycle.period,
+                    totalChars: this.totalChars,
+                };
+            }
         }
         return null;
     }
@@ -174,12 +215,35 @@ export class StreamLoopGuard {
     private detectRepetition(): LoopDetection | null {
         const tail = this.tail.slice(-CHAR_TAIL_WINDOW);
         if (tail.length < this.minLoopSpan) return null;
-        return detectCharPatternLoop(tail, {
+        const exact = detectCharPatternLoop(tail, {
             minRepeats: this.minRepeats,
             maxPatternLen: this.maxPatternLen,
             minLoopSpan: this.minLoopSpan,
             totalChars: this.totalChars,
         });
+        if (exact) return exact;
+
+        // Single-line counting loop (e.g. inline JSON/XML tool calls incrementing a number)
+        const normalizedTail = tail.replace(/\d+/g, '#');
+        if (normalizedTail !== tail && normalizedTail.length >= COUNTING_LOOP_MIN_SPAN) {
+            const counting = detectCharPatternLoop(normalizedTail, {
+                minRepeats: Math.max(this.minRepeats, COUNTING_LOOP_MIN_RUN_REPEATS),
+                maxPatternLen: this.maxPatternLen,
+                minLoopSpan: Math.max(this.minLoopSpan, COUNTING_LOOP_MIN_SPAN),
+                totalChars: this.totalChars,
+            });
+            if (
+                counting &&
+                counting.pattern?.includes('#') &&
+                hasStructuredCountingMarkup(normalizedTail.slice(-Math.min(normalizedTail.length, 400)))
+            ) {
+                return {
+                    ...counting,
+                    reason: 'counting_loop',
+                };
+            }
+        }
+        return null;
     }
 }
 

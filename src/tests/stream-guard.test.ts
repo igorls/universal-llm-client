@@ -494,3 +494,49 @@ describe('OpenAICompatibleClient runaway protection', () => {
         expect(args[1]).toContain('_invalid');
     });
 });
+
+describe('StreamLoopGuard counting-loop detection', () => {
+    test('aborts a multi-line step-incrementing update_plan tool-call loop', () => {
+        const guard = new StreamLoopGuard({ checkIntervalPushes: 1 });
+        for (let step = 1; step <= 25; step++) {
+            const block = `<tool_call>\n<function=update_plan>\n<parameter=step>${step}</parameter>\n</function>\n</tool_call>\n`;
+            if (guard.push(block)) break;
+        }
+        expect(guard.detection?.reason).toBe('counting_loop');
+        expect(guard.detection?.repeats).toBeGreaterThanOrEqual(8);
+    });
+
+    test('aborts a waitMs-incrementing run_command tool-call loop', () => {
+        const guard = new StreamLoopGuard({ checkIntervalPushes: 1 });
+        for (let i = 1; i <= 20; i++) {
+            const block = `<tool_call>{"name":"run_command","arguments":{"command":"bun civitai/crucible.mjs review 623 2>&1 | Select-Object -First 60","waitMs":${i * 30_000}}}</tool_call>\n`;
+            if (guard.push(block)) break;
+        }
+        expect(guard.detection?.reason).toBe('counting_loop');
+    });
+
+    test('does not false-positive on a legitimate numbered list with distinct items', () => {
+        const guard = new StreamLoopGuard({ checkIntervalPushes: 1 });
+        const items = [
+            'Inspect the authentication middleware for stale token handling.',
+            'Verify SQLite WAL checkpoint frequency under high concurrency.',
+            'Add reconnect grace window to ApprovalRouter for transient drops.',
+            'Normalize JSON key order in tool repetition guard signatures.',
+            'Downscale large vision PNGs to JPEG before model upload.',
+            'Batch DreamAgent topic organization into 35-item chunks.',
+            'Group entity merge candidates by entity type before deduplicating.',
+            'Promote find_files into turn-1 essential workspace tools.',
+            'Allow agent souls to pin whole non-gated modules declaratively.',
+            'Surface PowerShell quoting recovery hints on non-zero shell exits.',
+            'Distill structural tool-failure recoveries into procedural memory.',
+            'Redact sensitive fields and base64 blobs before lesson distillation.',
+            'Cap procedural tool lessons at 25 entries per agent.',
+            'Run oxfmt and root TypeScript typecheck before deployment.',
+            'Restart the supervised Core cleanly when no turns are active.',
+        ];
+        for (let i = 0; i < items.length; i++) {
+            expect(guard.push(`${i + 1}. ${items[i]}\n`)).toBeNull();
+        }
+        expect(guard.detection).toBeNull();
+    });
+});
