@@ -7,6 +7,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [4.8.1] - 2026-12-09
+
+### Fixed
+
+- **Structured counting-loop detection in `StreamLoopGuard`** — `StreamLoopGuard` now detects digit-normalized `counting_loop` degeneration (both multi-line cycles and single-line JSON/XML bursts) when the repeating template carries structured markup (`<...>` or `{...}`), aborting runaway tool-call streams that increment numeric arguments (such as `step: 1..1050` or `waitMs: 30000..13140000`) within ~8–10 repeats without false-positiving on numbered prose lists.
+- **Orphan reasoning closer reclassification (`text_reset`)** — `StandardChatDecoder` emits a `text_reset` event when an orphan `</think>` closer reclassifies previously streamed text into reasoning, preventing clients from leaving duplicated thought monologues in visible content.
+- **Qwen4 vision capability inference** — `OpenAICompatibleClient` includes Qwen4 model IDs in built-in vision capability inference.
+
 ## [4.8.0] - 2026-12-05
 
 ### Added
