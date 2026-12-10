@@ -109,6 +109,26 @@ export abstract class BaseLLMClient {
         inputs: readonly (string | EmbeddingInput)[],
         options: EmbedOptions = {},
     ): Promise<EmbeddingResult> {
+        return this.collectEmbeddings(inputs, options, vector =>
+            Array.isArray(vector) ? vector : Array.from(vector),
+        );
+    }
+
+    /** As embedMany(), with typed vectors suitable for a vector store. */
+    async embedManyFloat32(
+        inputs: readonly (string | EmbeddingInput)[],
+        options: EmbedOptions = {},
+    ): Promise<EmbeddingResult<Float32Array>> {
+        return this.collectEmbeddings(inputs, options, vector =>
+            vector instanceof Float32Array ? vector : new Float32Array(vector),
+        );
+    }
+
+    private async collectEmbeddings<Vector extends number[] | Float32Array>(
+        inputs: readonly (string | EmbeddingInput)[],
+        options: EmbedOptions,
+        convert: (vector: number[] | Float32Array) => Vector,
+    ): Promise<EmbeddingResult<Vector>> {
         const items = toEmbeddingInputs(inputs);
         const task = options.task;
         const format = resolveEmbeddingPromptFormat(options.promptFormat ?? this.options.embeddingPromptFormat);
@@ -118,7 +138,7 @@ export abstract class BaseLLMClient {
         const dimensions = options.dimensions ?? this.options.embeddingDimensions;
         const batchSize = Math.max(1, Math.floor(options.batchSize ?? this.embeddingBatchLimit()));
 
-        const embeddings: number[][] = [];
+        const embeddings: Vector[] = [];
         let model: string | undefined;
         let inputTokens: number | undefined;
         for (let start = 0; start < texts.length; start += batchSize) {
@@ -128,6 +148,7 @@ export abstract class BaseLLMClient {
                 titles: titles.slice(start, start + batchSize),
                 task,
                 dimensions,
+                encodingFormat: options.encodingFormat,
                 truncate: options.truncate ?? true,
                 keepAlive: options.keepAlive,
                 signal: options.signal,
@@ -138,7 +159,8 @@ export abstract class BaseLLMClient {
                 );
             }
             for (const vector of response.embeddings) {
-                embeddings.push(dimensions ? truncateEmbedding(vector, dimensions) : vector);
+                const sized = dimensions && vector.length > dimensions ? truncateEmbedding(vector, dimensions) : vector;
+                embeddings.push(convert(sized));
             }
             model ??= response.model;
             if (response.inputTokens !== undefined) inputTokens = (inputTokens ?? 0) + response.inputTokens;
@@ -159,7 +181,7 @@ export abstract class BaseLLMClient {
      * their batched endpoint; the default embeds the texts through `embedArray`
      * and ignores the request options.
      */
-    protected async requestEmbeddings(request: EmbeddingBatchRequest): Promise<EmbeddingBatchResponse> {
+    protected async requestEmbeddings(request: EmbeddingBatchRequest): Promise<EmbeddingBatchResponse<number[] | Float32Array>> {
         return { embeddings: await this.embedArray(request.texts) };
     }
 

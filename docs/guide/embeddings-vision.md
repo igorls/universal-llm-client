@@ -21,6 +21,14 @@ Use a separate `AIModel` for embeddings. The model name and the provider chain f
 
 ### Tasks, prompt formats and dimensions
 
+OpenAI-compatible servers can send packed little-endian float32 vectors. Set
+`encodingFormat: 'base64'` in the options to `embedMany` to request them. The
+client retries a refused encoding with float JSON and also accepts servers that
+return float arrays directly. The default wire format is `'float'`.
+`embedMany` returns ordinary arrays with either encoding. For a vector store,
+use `client.embedManyFloat32(inputs, { encodingFormat: 'base64' })` on the
+provider client to keep the decoded `Float32Array`s.
+
 `embedMany(inputs, options)` embeds a batch for a task and says what came back:
 
 ```typescript

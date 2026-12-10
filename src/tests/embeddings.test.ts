@@ -220,6 +220,40 @@ describe('Ollama /api/embed', () => {
 });
 
 describe('OpenAI-compatible /embeddings', () => {
+    test('base64 is decoded as little-endian float32 in input order, including dimension reduction', async () => {
+        serve(() => json({ data: [
+            { index: 1, embedding: 'AACAvwAAAD8=' }, // [-1, 0.5]
+            { index: 0, embedding: 'AABAQAAAgEAAAEBB' }, // [3, 4, 12]
+        ] }));
+        const client = new OpenAICompatibleClient(options(AIModelApiType.OpenAI));
+        const result = await client.embedManyFloat32(['a', 'b'], { encodingFormat: 'base64', dimensions: 2 });
+        expect(calls[0]!.body.encoding_format).toBe('base64');
+        expect(result.embeddings).toEqual([new Float32Array([0.6, 0.8]), new Float32Array([-1, 0.5])]);
+        const legacy = await client.embedMany(['a', 'b'], { encodingFormat: 'base64' });
+        expect(Array.isArray(legacy.embeddings[0])).toBe(true);
+        expect(legacy.embeddings[0]).toEqual([3, 4, 12]);
+    });
+
+    test('a refused encoding retries the same input as float, independently of truncation', async () => {
+        serve(call => call.body.encoding_format === 'base64'
+            ? json({ error: { param: 'encoding_format' } }, 422)
+            : json({ data: [{ embedding: [1, 0.5] }] }));
+        const client = new OpenAICompatibleClient(options(AIModelApiType.OpenAI));
+        const result = await client.embedManyFloat32(['unchanged'], { encodingFormat: 'base64', truncate: false });
+        expect(result.embeddings).toEqual([new Float32Array([1, 0.5])]);
+        expect(calls.map(c => [c.body.input, c.body.encoding_format])).toEqual([
+            ['unchanged', 'base64'], ['unchanged', 'float'],
+        ]);
+    });
+
+    test('a malformed base64 vector fails the batch', async () => {
+        const client = new OpenAICompatibleClient(options(AIModelApiType.OpenAI));
+        for (const embedding of ['AAAA', '!!!!', 'AADAfw==']) {
+            serve(() => json({ data: [{ embedding }] }));
+            await expect(client.embedManyFloat32(['x'], { encodingFormat: 'base64' })).rejects.toThrow();
+        }
+    });
+
     test('one request for the batch, vectors put back in input order by index', async () => {
         serve(() =>
             json({

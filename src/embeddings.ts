@@ -94,6 +94,8 @@ export type EmbeddingPromptFormatName = keyof typeof EMBEDDING_PROMPT_FORMATS;
 
 /** Options for `embedMany()`. */
 export interface EmbedOptions {
+    /** OpenAI-compatible wire encoding. Defaults to float. */
+    encodingFormat?: 'float' | 'base64';
     /** What the inputs are embedded for. Without a task, inputs are sent as plain text. */
     task?: EmbeddingTask;
     /**
@@ -124,9 +126,9 @@ export interface EmbedOptions {
 }
 
 /** What `embedMany()` returns. */
-export interface EmbeddingResult {
+export interface EmbeddingResult<Vector = number[]> {
     /** One vector per input, in input order. */
-    embeddings: number[][];
+    embeddings: Vector[];
     /** Model the server reported, or the configured one. */
     model: string;
     /** Length of the returned vectors. */
@@ -139,14 +141,15 @@ export interface EmbeddingResult {
 }
 
 /** What a protocol sends back for one batch; `embedMany()` assembles the result. */
-export interface EmbeddingBatchResponse {
-    embeddings: number[][];
+export interface EmbeddingBatchResponse<Vector = number[]> {
+    embeddings: Vector[];
     model?: string;
     inputTokens?: number;
 }
 
 /** What a protocol receives for one batch. Texts are already formatted. */
 export interface EmbeddingBatchRequest {
+    encodingFormat?: 'float' | 'base64';
     texts: string[];
     /** Original titles, for protocols that take them natively. */
     titles: (string | undefined)[];
@@ -226,7 +229,7 @@ export function normalizeEmbedding(vector: readonly number[]): number[] {
  * Cut a vector to its first `dimensions` values and re-normalize (Matryoshka
  * truncation). A vector already at or below that size is returned unchanged.
  */
-export function truncateEmbedding(vector: readonly number[], dimensions: number): number[] {
+export function truncateEmbedding(vector: readonly number[] | Float32Array, dimensions: number): number[] {
     if (!Number.isInteger(dimensions) || dimensions <= 0 || vector.length <= dimensions) return [...vector];
-    return normalizeEmbedding(vector.slice(0, dimensions));
+    return normalizeEmbedding(Array.from(vector.slice(0, dimensions)));
 }

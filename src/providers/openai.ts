@@ -636,21 +636,32 @@ const ENDPOINTS_WITHOUT_REPETITION_PENALTY = new Set<string>();
 /** Times an embedding batch refused as too long is cut and sent again. */
 const EMBEDDING_OVERFLOW_RETRIES = 3;
 
-/**
- * Whether an embeddings error can be an input longer than the model's window:
- * a 400 or 413 whose error names no field, or names `input`. Servers word the
- * refusal differently, so the wording is not read.
- */
-function mayBeLengthRefusal(error: unknown): boolean {
-    if (!(error instanceof LLMHttpError) || (error.status !== 400 && error.status !== 413)) return false;
-    let param: unknown;
+/** The field a server rejected, when it provides a structured error. */
+function refusedEmbeddingParam(error: LLMHttpError): string | undefined {
     try {
         const parsed = JSON.parse(error.body) as { param?: unknown; error?: { param?: unknown } };
-        param = parsed?.error?.param ?? parsed?.param;
+        const param = parsed?.error?.param ?? parsed?.param;
+        return typeof param === 'string' && param.length > 0 ? param : undefined;
     } catch {
-        return true;
+        return undefined;
     }
-    return typeof param !== 'string' || param === '' || param === 'input';
+}
+
+const LITTLE_ENDIAN = new Uint8Array(new Uint32Array([1]).buffer)[0] === 1;
+
+/** The OpenAI base64 wire representation is a packed array of little-endian IEEE-754 float32 values. */
+function decodeEmbedding(encoded: string): Float32Array {
+    const bytes = typeof Uint8Array.fromBase64 === 'function'
+        ? Uint8Array.fromBase64(encoded)
+        : Uint8Array.from(atob(encoded), c => c.charCodeAt(0));
+    if (bytes.length === 0 || bytes.length % 4 !== 0) throw new Error('Invalid base64 embedding byte length');
+    const values = new Float32Array(bytes.buffer, bytes.byteOffset, bytes.length / 4);
+    if (!LITTLE_ENDIAN) {
+        const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+        for (let i = 0; i < values.length; i++) values[i] = view.getFloat32(i * 4, true);
+    }
+    if (!values.every(Number.isFinite)) throw new Error('Non-finite value in base64 embedding');
+    return values;
 }
 
 /**
@@ -1907,15 +1918,14 @@ export class OpenAICompatibleClient extends BaseLLMClient {
     // ========================================================================
 
     async embed(text: string): Promise<number[]> {
-        const response = await this.requestEmbeddings({ texts: [text], titles: [undefined], truncate: true });
-        return response.embeddings[0] ?? [];
+        return (await this.embedArray([text]))[0] ?? [];
     }
 
     /** One `/embeddings` request for the whole array, instead of a request per text. */
     override async embedArray(texts: string[]): Promise<number[][]> {
         if (texts.length === 0) return [];
         const response = await this.requestEmbeddings({ texts, titles: texts.map(() => undefined), truncate: true });
-        return response.embeddings;
+        return response.embeddings.map(vector => Array.isArray(vector) ? vector : Array.from(vector));
     }
 
     /**
@@ -1931,26 +1941,43 @@ export class OpenAICompatibleClient extends BaseLLMClient {
      * long input does not cost the rest of the batch. A refusal that names a
      * field other than `input` is not about length and is thrown at once.
      */
-    protected override async requestEmbeddings(request: EmbeddingBatchRequest): Promise<EmbeddingBatchResponse> {
+    protected override async requestEmbeddings(
+        request: EmbeddingBatchRequest,
+    ): Promise<EmbeddingBatchResponse<number[] | Float32Array>> {
         let texts = request.texts;
-        for (let retry = 0; ; retry++) {
+        let encoding = request.encodingFormat ?? 'float';
+        let cuts = 0;
+        for (;;) {
             try {
-                return await this.postEmbeddings(request, texts);
+                return await this.postEmbeddings(request, texts, encoding);
             } catch (error) {
-                const shorter =
-                    request.truncate && retry < EMBEDDING_OVERFLOW_RETRIES && mayBeLengthRefusal(error)
-                        ? shortenForOverflowRetry(texts)
-                        : null;
+                if (!(error instanceof LLMHttpError)) throw error;
+                const param = refusedEmbeddingParam(error);
+                if (
+                    encoding === 'base64' && (error.status === 400 || error.status === 422) &&
+                    (!param || param === 'encoding_format')
+                ) {
+                    encoding = 'float';
+                    continue;
+                }
+                const mayOverflow = (error.status === 400 || error.status === 413) && (!param || param === 'input');
+                if (!mayOverflow || !request.truncate || cuts >= EMBEDDING_OVERFLOW_RETRIES) throw error;
+                const shorter = shortenForOverflowRetry(texts);
                 if (!shorter) throw error;
                 texts = shorter;
+                cuts++;
             }
         }
     }
 
-    private async postEmbeddings(request: EmbeddingBatchRequest, texts: string[]): Promise<EmbeddingBatchResponse> {
+    private async postEmbeddings(
+        request: EmbeddingBatchRequest,
+        texts: string[],
+        encoding: 'float' | 'base64',
+    ): Promise<EmbeddingBatchResponse<number[] | Float32Array>> {
         const response = await httpRequest<{
             model?: string;
-            data?: Array<{ index?: number; embedding?: number[] }>;
+            data?: Array<{ index?: number; embedding?: number[] | string }>;
             usage?: { prompt_tokens?: number };
         }>(this.buildUrl('/embeddings'), {
             method: 'POST',
@@ -1958,7 +1985,7 @@ export class OpenAICompatibleClient extends BaseLLMClient {
             body: {
                 model: this.options.model,
                 input: texts.length === 1 ? texts[0] : texts,
-                encoding_format: 'float',
+                encoding_format: encoding,
                 ...(request.dimensions ? { dimensions: request.dimensions } : {}),
             },
             timeout: this.options.timeout ?? 30000,
@@ -1968,11 +1995,12 @@ export class OpenAICompatibleClient extends BaseLLMClient {
         if (!Array.isArray(data)) {
             throw new Error('Embedding response has no data array');
         }
-        const ordered: number[][] = new Array(request.texts.length);
+        const ordered: (number[] | Float32Array)[] = new Array(request.texts.length);
         data.forEach((item, position) => {
             const index = item.index ?? position;
-            if (Array.isArray(item.embedding) && index >= 0 && index < ordered.length) {
-                ordered[index] = item.embedding;
+            if (Number.isInteger(index) && index >= 0 && index < ordered.length) {
+                if (typeof item.embedding === 'string') ordered[index] = decodeEmbedding(item.embedding);
+                else if (Array.isArray(item.embedding)) ordered[index] = item.embedding;
             }
         });
         const embeddings = Array.from(ordered, vector => vector ?? []);
