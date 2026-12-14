@@ -496,6 +496,37 @@ describe('OpenAICompatibleClient runaway protection', () => {
 });
 
 describe('StreamLoopGuard counting-loop detection', () => {
+    // A planning block can span more than eight lines and exceed the character
+    // detector's period, with no blank lines between consecutive calls.
+    const plan = (step: number, task = 'Inspect the workflow and check the model inputs.') => [
+        '<tool_call>', '<function=update_plan>', '<parameter=note>', task, '</parameter>',
+        '<parameter=steps>', JSON.stringify([task, 'Verify the graph and run the next step.'.repeat(4)]),
+        '</parameter>', '<parameter=step>', String(step), '</parameter>', '</function>', '</tool_call>',
+    ].join('\n') + '\n';
+
+    test.each([false, true])('bounds long XML cycles in a streaming thought (counting: %p)', counting => {
+        const guard = new StreamLoopGuard();
+        const input = 'prefix\n' + Array.from({ length: 24 }, (_, i) => plan(counting ? i : 0)).join('');
+        for (let offset = 0; offset < input.length; offset += 4) {
+            if (guard.push(input.slice(offset, offset + 4))) break;
+        }
+        expect(guard.detection).not.toBeNull();
+        expect(guard.detection!.totalChars).toBeLessThan(input.length / 2);
+    });
+
+    test('a single coalesced delta trips the guard and leaves only the healthy prefix', () => {
+        const input = 'prefix\n' + plan(0).repeat(8);
+        expect(new StreamLoopGuard().push(input)).not.toBeNull();
+        expect(stripRepeatedTail(input)).toBe('prefix');
+    });
+
+    test('different tool payloads and a short retry do not constitute a cycle', () => {
+        const guard = new StreamLoopGuard({ checkIntervalPushes: 1 });
+        for (const letter of 'abcdefghijklmnopqrst') guard.push(plan(0, letter.repeat(80)));
+        guard.push(plan(1).repeat(2));
+        expect(guard.detection).toBeNull();
+    });
+
     test('aborts a multi-line step-incrementing update_plan tool-call loop', () => {
         const guard = new StreamLoopGuard({ checkIntervalPushes: 1 });
         for (let step = 1; step <= 25; step++) {

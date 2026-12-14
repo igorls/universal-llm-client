@@ -101,6 +101,7 @@ export class StreamLoopGuard {
     private tail = '';
     private totalChars = 0;
     private pushes = 0;
+    private checkedChars = 0;
     private detected: LoopDetection | null = null;
 
     private readonly checkIntervalPushes: number;
@@ -148,7 +149,12 @@ export class StreamLoopGuard {
             return this.detected;
         }
 
-        if (this.pushes % this.checkIntervalPushes !== 0) return null;
+        // A proxy can coalesce hundreds of tokens into a single delta. Check
+        // before an entire tail of evidence slides out between push counts.
+        if (this.pushes % this.checkIntervalPushes !== 0 && this.totalChars - this.checkedChars < CHAR_TAIL_WINDOW) {
+            return null;
+        }
+        this.checkedChars = this.totalChars;
 
         const found = this.detectRepetition() ?? this.detectUnitLoop();
         if (found) this.detected = found;
@@ -167,7 +173,7 @@ export class StreamLoopGuard {
             minRunRepeats: this.minParagraphRepeats,
             minLoopSpan: this.minLoopSpan,
         };
-        for (const separator of [PARAGRAPH_SEPARATOR, LINE_SEPARATOR]) {
+        for (const separator of unitSeparators(this.tail)) {
             const units = splitUnits(this.tail, separator);
             const cycle = findTrailingCycle(
                 units.map((u) => u.text),
@@ -282,6 +288,14 @@ function detectCharPatternLoop(
 
 const PARAGRAPH_SEPARATOR = /\n{2,}/g;
 const LINE_SEPARATOR = /\n+/g;
+const TEXT_UNITS = [PARAGRAPH_SEPARATOR, LINE_SEPARATOR];
+const TOOL_UNITS = [/(?=<tool_call>)/g, ...TEXT_UNITS];
+
+// A single XML tool call can be many lines long, without a paragraph
+// boundary. Compare whole payloads so the period is independent of formatting.
+function unitSeparators(text: string): readonly RegExp[] {
+    return text.includes('</tool_call>') ? TOOL_UNITS : TEXT_UNITS;
+}
 
 interface Unit {
     /** Trimmed unit text. */
@@ -298,10 +312,9 @@ interface Unit {
  */
 function splitUnits(text: string, separator: RegExp): Unit[] {
     const units: Unit[] = [];
-    const re = new RegExp(separator.source, 'g');
     let cursor = 0;
-    let match: RegExpExecArray | null;
-    while ((match = re.exec(text)) !== null) {
+    // matchAll advances even at a zero-width start-of-call boundary.
+    for (const match of text.matchAll(separator)) {
         pushUnit(units, text, cursor, match.index);
         cursor = match.index + match[0].length;
     }
@@ -515,7 +528,7 @@ export function stripRepeatedTail(text: string, options: StreamLoopGuardOptions 
         minLoopSpan: options.minLoopSpan ?? 600,
     };
 
-    for (const separator of [PARAGRAPH_SEPARATOR, LINE_SEPARATOR]) {
+    for (const separator of unitSeparators(text)) {
         const units = splitUnits(text, separator);
         const cycle = findTrailingCycle(
             units.map((u) => u.text),
