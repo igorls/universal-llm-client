@@ -49,7 +49,7 @@ export interface StreamLoopGuardOptions {
     readonly maxChars?: number;
     /** Consecutive identical paragraphs/lines that count as a loop (default 4). */
     readonly minParagraphRepeats?: number;
-    /** Largest multi-unit cycle period to test, in paragraphs/lines (default 8). */
+    /** Largest multi-unit cycle period to test, in paragraphs/lines (default 16). */
     readonly maxCyclePeriod?: number;
     /** Repeats required for a multi-unit cycle (period ≥ 2) to count (default 3). */
     readonly minCycleRepeats?: number;
@@ -86,6 +86,8 @@ function hasStructuredCountingMarkup(text: string): boolean {
  * O(maxPatternLen × window) scan cheap however wide `tailWindow` grows.
  */
 const CHAR_TAIL_WINDOW = 2048;
+// Share the bound across live detection and recovery of the completed text.
+const DEFAULT_MAX_CYCLE_PERIOD = 16;
 
 /** Span floor for a plain run of one identical unit (period 1). */
 const UNIT_RUN_SPAN_FLOOR = 240;
@@ -123,7 +125,7 @@ export class StreamLoopGuard {
         this.minLoopSpan = options.minLoopSpan ?? 600;
         this.maxChars = options.maxChars ?? 400_000;
         this.minParagraphRepeats = options.minParagraphRepeats ?? 4;
-        this.maxCyclePeriod = options.maxCyclePeriod ?? 8;
+        this.maxCyclePeriod = options.maxCyclePeriod ?? DEFAULT_MAX_CYCLE_PERIOD;
         this.minCycleRepeats = options.minCycleRepeats ?? 3;
     }
 
@@ -485,7 +487,7 @@ function longestCycleAt(
     minRun: number,
 ): { period: number; repeats: number } | null {
     let best: { period: number; repeats: number; covered: number } | null = null;
-    const maxPeriod = Math.min(8, Math.floor((units.length - i) / 2));
+    const maxPeriod = Math.min(DEFAULT_MAX_CYCLE_PERIOD, Math.floor((units.length - i) / 2));
     for (let period = 1; period <= maxPeriod; period++) {
         let blockChars = 0;
         for (let k = 0; k < period; k++) blockChars += units[i + k]!.trim().length;
@@ -522,7 +524,7 @@ function blockMatches(units: readonly string[], a: number, b: number, length: nu
  */
 export function stripRepeatedTail(text: string, options: StreamLoopGuardOptions = {}): string {
     const opts: CycleOptions = {
-        maxCyclePeriod: options.maxCyclePeriod ?? 8,
+        maxCyclePeriod: options.maxCyclePeriod ?? DEFAULT_MAX_CYCLE_PERIOD,
         minCycleRepeats: options.minCycleRepeats ?? 3,
         minRunRepeats: options.minParagraphRepeats ?? 4,
         minLoopSpan: options.minLoopSpan ?? 600,

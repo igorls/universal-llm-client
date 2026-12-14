@@ -12,6 +12,28 @@ import {
 import { OpenAICompatibleClient } from '../providers/openai.js';
 import { AIModelApiType } from '../interfaces.js';
 
+describe('long prose cycles', () => {
+    // Eleven distinct paragraphs, individually longer than the character detector's window of periods.
+    const block = Array.from({ length: 11 }, (_, i) =>
+        String.fromCharCode(65 + i) + ' This section documents a different step in a multi-stage process.'.repeat(5),
+    ).join('\n\n') + '\n\n';
+    test.each([7, 100, 400])('stops an eleven-paragraph cycle at %i chars per chunk', size => {
+        const guard = new StreamLoopGuard();
+        const stream = block.repeat(6);
+        for (let i = 0; i < stream.length; i += size) {
+            if (guard.push(stream.slice(i, i + size))) break;
+        }
+        expect(guard.detection).toMatchObject({ reason: 'cycle_loop', period: 11 });
+        expect(guard.detection!.totalChars).toBeLessThan(block.length * 4);
+    });
+    test('strips only the cycling tail and preserves a caller-specified shorter period', () => {
+        const stream = 'Stable prefix.\n\n' + block.repeat(3);
+        expect(stripRepeatedTail(stream).trim()).toBe('Stable prefix.');
+        expect(stripRepeatedTail(stream, { maxCyclePeriod: 8 })).toBe(stream);
+        expect(new StreamLoopGuard().push(block.repeat(2))).toBeNull();
+    });
+});
+
 /**
  * The verbatim 5-paragraph, ~875-char cycle from the threejs-game session
  * (conv_ms02efk4_bf0w), which looped 18× past every guard in the stack.
