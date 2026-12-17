@@ -52,6 +52,7 @@ import {
 } from './openai-model-catalog.js';
 import { ResponsesClient, parseModelVariant } from './openai-responses.js';
 import {
+    assertDecisionQuestions,
     DecisionContextLimitError,
     isDecisionContextLimit,
     parseDecisionResponse,
@@ -64,8 +65,7 @@ import {
     decisionApiFor,
     openAIDecisionRequest,
     parseOpenAIDecisionResponse,
-    TYPESAFE_IMAGES_HEADER,
-    typesafeDecisionRequest,
+    systemOneDecisionRequest,
 } from '../decision-protocols.js';
 
 const VLLM_AUTO_TOOL_CHOICE_HINT =
@@ -2025,27 +2025,35 @@ export class OpenAICompatibleClient extends BaseLLMClient {
 
     /**
      * Ask a decision model. A System One server adds `/systemone` beside its
-     * OpenAI-compatible routes (`extraBody` carries the fields it defines
-     * beyond the protocol); TypeSafe serves the same protocol with images as
-     * assets; OpenAI's own API serves `/decisions`, translated to and from
-     * System One (decision-protocols.ts). `extraBody` is not sent to those two.
+     * OpenAI-compatible routes (`policy`, `temperature`, `promptCacheKey` and
+     * `extraBody` carry NInfer extensions, while images travel as TypeSafe
+     * `assets` in JSON or multipart form-data); TypeSafe serves the same
+     * protocol without NInfer extensions; OpenAI's own API serves `/decisions`,
+     * translated to and from System One (decision-protocols.ts).
      */
     override async decide<const Questions extends DecisionQuestions>(
         state: DecisionState,
         questions: Questions,
         options?: DecideOptions,
     ): Promise<DecisionResult<Questions>> {
+        assertDecisionQuestions(questions);
         // Gemini is reached through the Google client; an OpenAI-compatible client never speaks it.
         const detected = decisionApiFor(this.options.url);
         const api = this.options.decisionApi ?? (detected === 'gemini' ? 'systemone' : detected);
         const model = options?.model ?? this.options.model;
         const images = options?.images ?? [];
         try {
-            const request = (path: string, body: Record<string, unknown>, headers: Record<string, string> = {}) =>
+            const request = (
+                path: string,
+                body: Record<string, unknown> | FormData,
+                headers: Readonly<Record<string, string>> = {},
+                tapBody?: unknown,
+            ) =>
                 httpRequest<unknown>(this.buildUrl(path), {
                     method: 'POST',
                     headers: { ...buildHeaders(this.options), ...headers },
                     body,
+                    ...(tapBody !== undefined ? { tapBody } : {}),
                     timeout: options?.timeout ?? this.options.timeout ?? 30000,
                     ...(options?.signal ? { signal: options.signal } : {}),
                     ...(options?.fetch ? { fetch: options.fetch } : {}),
@@ -2054,21 +2062,18 @@ export class OpenAICompatibleClient extends BaseLLMClient {
                 const response = await request('/decisions', openAIDecisionRequest(model, state, questions, images));
                 return parseOpenAIDecisionResponse(questions, response.data, this.options.url);
             }
-            if (api === 'typesafe') {
-                const response = await request(
-                    '/systemone',
-                    typesafeDecisionRequest(model, state, questions, images),
-                    images.length ? TYPESAFE_IMAGES_HEADER : {},
-                );
-                return parseDecisionResponse(questions, response.data, this.options.url);
-            }
-            const response = await request('/systemone', {
-                ...options?.extraBody,
-                model,
-                state,
-                questions,
-                ...(images.length ? { images } : {}),
+            const prepared = systemOneDecisionRequest(model, state, questions, {
+                images,
+                imageTransport: options?.imageTransport,
+                promptCacheKey: options?.promptCacheKey,
+                policy: options?.policy,
+                readout: options?.readout,
+                boxConfidence: options?.boxConfidence,
+                temperature: options?.temperature,
+                extraBody: options?.extraBody,
+                includeExtensions: api !== 'typesafe',
             });
+            const response = await request('/systemone', prepared.body, prepared.headers, prepared.jsonBody);
             return parseDecisionResponse(questions, response.data, this.options.url);
         } catch (error) {
             if (error instanceof LLMHttpError && isDecisionContextLimit(error)) {

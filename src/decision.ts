@@ -3,11 +3,11 @@
  *
  * A decision model answers typed questions about a state in one forward pass
  * and returns probabilities instead of text. The wire protocol is
- * `POST /v1/systemone` with `{ model, state, questions }`; three question types
- * exist: `noul` (yes/no), `choice` (one of a closed set) and `score` (a graded
- * level). Acceptance thresholds and abstention belong to the caller: every
- * probability is relative to the options supplied, so even a state with no
- * evidence produces a winner.
+ * `POST /v1/systemone` with `{ model, state, questions }`; four question types
+ * exist: `noul` (yes/no), `choice` (one of a closed set), `score` (a graded
+ * level) and `box` (grounded image bounding box). Acceptance thresholds and
+ * abstention belong to the caller: every probability is relative to the options
+ * supplied, so even a state with no evidence produces a winner.
  *
  * Zero dependencies — pure TypeScript.
  */
@@ -39,7 +39,20 @@ export interface DecisionScoreQuestion {
     readonly criteria: readonly string[];
 }
 
-export type DecisionQuestion = DecisionNoulQuestion | DecisionChoiceQuestion | DecisionScoreQuestion;
+/** Locate one object in an image (TypeSafe / NInfer `box` question). */
+export interface DecisionBoxQuestion {
+    readonly type: 'box';
+    /** What to locate in the image (serialized as `instructions`; optional — defaults on server). */
+    readonly instructions?: string;
+    /** Alias for `instructions` when `instructions` is omitted (serialized as `instructions`). */
+    readonly target?: string;
+}
+
+export type DecisionQuestion =
+    | DecisionNoulQuestion
+    | DecisionChoiceQuestion
+    | DecisionScoreQuestion
+    | DecisionBoxQuestion;
 
 /** Named questions, all asked about the same state in one request. */
 export type DecisionQuestions = Readonly<Record<string, DecisionQuestion>>;
@@ -74,12 +87,38 @@ export interface DecisionScoreAnswer {
     readonly probabilities: readonly number[];
 }
 
-/** A `noul` answers with P(yes); a `choice` and a `score` with their distribution. */
+/** Normalized box edges in `[0, 1]` from the top-left corner (`left < right`, `top < bottom`). */
+export interface DecisionBoxCoordinates {
+    readonly top: number;
+    readonly bottom: number;
+    readonly left: number;
+    readonly right: number;
+}
+
+export interface DecisionBoxAnswer {
+    readonly type: 'box';
+    /** Normalized fractions in `[0, 1]` from the top-left corner, as TypeSafe / NInfer returns. */
+    readonly box: DecisionBoxCoordinates;
+    /**
+     * Normalized `[x1, y1, x2, y2]` coordinates on the `0..1000` scale derived from `box`
+     * (`[left, top, right, bottom] * 1000`, rounded to integer).
+     */
+    readonly bbox2d: readonly [number, number, number, number];
+    /**
+     * Confidence in `[0, 1]`, or `null` when unavailable (e.g. `boxConfidence: 'none'` or
+     * digit-tree budget exhausted).
+     */
+    readonly confidence: number | null;
+}
+
+/** A `noul` answers with P(yes); `choice`, `score`, and `box` with their structured shapes. */
 export type DecisionAnswer<Question extends DecisionQuestion> = Question extends DecisionChoiceQuestion
     ? DecisionChoiceAnswer<Extract<keyof Question['criteria'], string>>
     : Question extends DecisionScoreQuestion
         ? DecisionScoreAnswer
-        : number;
+        : Question extends DecisionBoxQuestion
+            ? DecisionBoxAnswer
+            : number;
 
 export type DecisionAnswers<Questions extends DecisionQuestions> = {
     readonly [Id in keyof Questions]: DecisionAnswer<Questions[Id]>;
@@ -101,9 +140,63 @@ export interface DecisionResult<Questions extends DecisionQuestions = DecisionQu
     readonly usage?: DecisionUsage;
 }
 
+export type DecisionImageFormat = 'png' | 'jpg' | 'jpeg';
+
+export interface DecisionImageAsset {
+    /**
+     * Base64 image data (plain base64, or a `data:image/...;base64,...` URI which is normalized)
+     * or raw PNG/JPEG bytes (`Uint8Array` / `ArrayBuffer`).
+     */
+    readonly data: string | Uint8Array | ArrayBuffer;
+    /** Explicit image format (`png`, `jpg`, `jpeg`); inferred from magic bytes or data URI when omitted. */
+    readonly format?: DecisionImageFormat;
+    /**
+     * Reference placeholder placed in `state` or question `instructions`/`criteria`
+     * (default: `image-1`, `image-2`, ...). When already referenced in `state` or any question,
+     * `state` is left untouched without duplicating the placeholder.
+     */
+    readonly reference?: string;
+}
+
+/** One image attached to a decision request: base64 string, raw bytes, or a named asset. */
+export type DecisionImage = string | Uint8Array | ArrayBuffer | DecisionImageAsset;
+
+/**
+ * How images are transmitted to System One / TypeSafe endpoints:
+ * - `'auto'` (default): `multipart/form-data` when any image carries raw bytes, JSON `assets` otherwise.
+ * - `'json'`: always JSON `assets` with `data_base64`.
+ * - `'multipart'`: always `multipart/form-data` with a `request` JSON part and binary image parts.
+ */
+export type DecisionImageTransport = 'auto' | 'json' | 'multipart';
+
+/** How NInfer evaluates a System One decision (`policy.readout`). */
+export type DecisionReadout = 'single' | 'averaged';
+
+/** How NInfer computes confidence for `box` questions (`policy.box_confidence`). */
+export type DecisionBoxConfidence = 'tree' | 'greedy_path' | 'none';
+
+/** NInfer System One `policy` extension options. */
+export interface DecisionPolicy {
+    /** `'single'` (fast 1-pass readout) or `'averaged'` (3-framing averaged readout). */
+    readonly readout?: DecisionReadout;
+    /** Box confidence strategy: `'tree'` (BFS digit tree), `'greedy_path'` (fast Pass-1), or `'none'` (`null`). */
+    readonly boxConfidence?: DecisionBoxConfidence;
+    /** Thinking tokens allowed for high-entropy escalation; `0` disables escalation. */
+    readonly reasoningBudget?: number;
+    /** Normalised entropy threshold in `[0, 1]` above which a question escalates. */
+    readonly escalateEntropy?: number;
+    /** Weight in `[0, 1]` of the escalated answer when mixed into the distribution. */
+    readonly answerWeight?: number;
+}
+
 export interface DecideOptions {
-    /** Base64 images (no data URLs), shared by every question. Vision decision models only. */
-    readonly images?: readonly string[];
+    /**
+     * Images shared by every question (base64 strings, raw PNG/JPEG bytes, or named assets).
+     * Vision decision models only.
+     */
+    readonly images?: readonly DecisionImage[];
+    /** Wire encoding for images on System One / TypeSafe endpoints. Default: `'auto'`. */
+    readonly imageTransport?: DecisionImageTransport;
     /** Model for this call, instead of the configured one. */
     readonly model?: string;
     /** Per-call timeout in ms, instead of the configured one. */
@@ -112,8 +205,24 @@ export interface DecideOptions {
     /** Affinity key: within a pool, keep hitting the same node (see `ChatOptions.sessionKey`). */
     readonly sessionKey?: string;
     /**
+     * Explicit prompt-cache key sent as the `X-Prompt-Cache-Key` header on System One requests
+     * so NInfer can reuse shared `state` prefix checkpoints across sequential calls.
+     */
+    readonly promptCacheKey?: string;
+    /**
+     * NInfer System One decision policy (`readout`, `boxConfidence`, `reasoningBudget`,
+     * `escalateEntropy`, `answerWeight`). Merged with any `extraBody.policy`. System One only.
+     */
+    readonly policy?: DecisionPolicy;
+    /** Shorthand for `policy.readout` (`'single'` | `'averaged'`). System One only. */
+    readonly readout?: DecisionReadout;
+    /** Shorthand for `policy.boxConfidence` (`'tree'` | `'greedy_path'` | `'none'`). System One only. */
+    readonly boxConfidence?: DecisionBoxConfidence;
+    /** Candidate-logit temperature (`> 0`). System One only. */
+    readonly temperature?: number;
+    /**
      * Request fields a server defines beyond the protocol, merged into the body.
-     * Sent on the OpenAI-compatible protocol only; the Ollama protocol has none.
+     * Sent on the OpenAI-compatible System One protocol only; the Ollama and vendor protocols have none.
      */
     readonly extraBody?: Readonly<Record<string, unknown>>;
     /** Transport for this call instead of the global `fetch` (a test double, a proxy-aware fetch). */
@@ -181,6 +290,12 @@ export class DecisionContextLimitError extends LLMHttpError {
 
 export const MAX_DECISION_OPTIONS = 255;
 export const MAX_DECISION_LEVELS = 10;
+export const MAX_DECISION_BOX_QUESTIONS = 64;
+
+/** True when at least one question in `questions` is a `box` grounding question. */
+export function hasBoxQuestions(questions: DecisionQuestions): boolean {
+    return Object.values(questions).some(question => question.type === 'box');
+}
 
 /**
  * Reject a request the protocol does not allow, before anything is sent. How
@@ -190,6 +305,7 @@ export const MAX_DECISION_LEVELS = 10;
 export function assertDecisionQuestions(questions: DecisionQuestions): void {
     const ids = Object.keys(questions);
     if (ids.length < 1) throw new Error('A decision needs at least one question');
+    let boxCount = 0;
     for (const id of ids) {
         const question = questions[id]!;
         if (question.type === 'choice') {
@@ -202,6 +318,12 @@ export function assertDecisionQuestions(questions: DecisionQuestions): void {
             const levels = question.criteria.length;
             if (levels < 1 || levels > MAX_DECISION_LEVELS) {
                 throw new Error(`A score needs 1 to ${MAX_DECISION_LEVELS} levels`);
+            }
+        }
+        if (question.type === 'box') {
+            boxCount++;
+            if (boxCount > MAX_DECISION_BOX_QUESTIONS) {
+                throw new Error(`A decision allows at most ${MAX_DECISION_BOX_QUESTIONS} box questions`);
             }
         }
     }
@@ -307,6 +429,41 @@ function noulAnswer(answer: unknown): number {
     return answer['noul'];
 }
 
+function boxAnswer(answer: unknown): DecisionBoxAnswer {
+    const invalid = (): never => {
+        throw new DecisionResponseError('box', 'The server returned an invalid box answer');
+    };
+    if (!isRecord(answer) || answer['type'] !== 'box') return invalid();
+    const rawBox = answer['box'];
+    const confidence = answer['confidence'];
+    if (!isRecord(rawBox)) return invalid();
+    const top = rawBox['top'];
+    const bottom = rawBox['bottom'];
+    const left = rawBox['left'];
+    const right = rawBox['right'];
+    if (
+        !isProbability(top)
+        || !isProbability(bottom)
+        || !isProbability(left)
+        || !isProbability(right)
+        || !(left < right)
+        || !(top < bottom)
+    ) return invalid();
+    if (confidence !== null && !isProbability(confidence)) return invalid();
+    const bbox2d: readonly [number, number, number, number] = [
+        Math.round(left * 1000),
+        Math.round(top * 1000),
+        Math.round(right * 1000),
+        Math.round(bottom * 1000),
+    ];
+    return {
+        type: 'box',
+        box: { top, bottom, left, right },
+        bbox2d,
+        confidence,
+    };
+}
+
 /**
  * Validate a `/v1/systemone` response against the questions asked. Every
  * question must have a well-formed answer, or the whole response is rejected:
@@ -324,6 +481,7 @@ export function parseDecisionResponse<const Questions extends DecisionQuestions>
         const answer = Object.hasOwn(answers, id) ? answers[id] : undefined;
         if (question.type === 'choice') return [id, choiceAnswer(question, answer, rounded)] as const;
         if (question.type === 'score') return [id, scoreAnswer(question, answer, rounded)] as const;
+        if (question.type === 'box') return [id, boxAnswer(answer)] as const;
         return [id, noulAnswer(answer)] as const;
     });
     const usage = isRecord(body) ? body['usage'] : undefined;
@@ -375,6 +533,10 @@ export function toSystemOneResponse<const Questions extends DecisionQuestions>(
         Object.entries(questions).map(([id, question]) => {
             const answer = (result.answers as Record<string, unknown>)[id];
             if (question.type === 'noul') return [id, { type: 'noul', noul: answer }];
+            if (question.type === 'box') {
+                const box = answer as DecisionBoxAnswer;
+                return [id, { type: 'box', box: box.box, confidence: box.confidence }];
+            }
             if (question.type === 'score') {
                 const score = answer as DecisionScoreAnswer;
                 return [id, {

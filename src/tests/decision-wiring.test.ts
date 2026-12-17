@@ -7,7 +7,7 @@
 
 import { afterEach, describe, expect, test } from 'bun:test';
 import { createDecisionClient } from '../decision-client.js';
-import { parseDecisionResponse, toSystemOneResponse } from '../decision.js';
+import { DecisionUnsupportedError, parseDecisionResponse, toSystemOneResponse } from '../decision.js';
 import { decisionApiFor, translateSystemOneRequest } from '../decision-protocols.js';
 
 const QUESTIONS = {
@@ -156,7 +156,32 @@ describe('System One served from another API', () => {
     test('System One servers get the body as sent, extensions included', () => {
         const t = translateSystemOneRequest('systemone', BODY, 'upstream');
         expect(t.body).toEqual({ ...BODY, model: 'upstream' });
+        expect(t.headers).toEqual({});
         expect(t.reply(SYSTEM_ONE_REPLY)).toEqual(SYSTEM_ONE_REPLY);
+    });
+
+    test('System One proxy translates top-level images to assets with the images header and preserves policy', () => {
+        const t = translateSystemOneRequest(
+            'systemone',
+            { ...BODY, images: ['iVBORw0KGgo='], policy: { readout: 'single', box_confidence: 'greedy_path' } },
+            'upstream',
+        );
+        expect(Object.hasOwn(t.body, 'images')).toBe(false);
+        expect(t.body['assets']).toEqual({
+            'image-1': { type: 'image', format: 'png', data_base64: 'iVBORw0KGgo=' },
+        });
+        expect(t.body['state']).toBe('I was charged twice.\n\nimage-1');
+        expect(t.body['policy']).toEqual({ readout: 'single', box_confidence: 'greedy_path' });
+        expect(t.headers).toEqual({ 'TypeSafe-Danger-Zone-Images': 'true' });
+    });
+
+    test('System One proxy maps box.target -> instructions and rejects box on OpenAI/Gemini', () => {
+        const boxBody = { ...BODY, questions: { btn: { type: 'box', target: 'Submit button' } } };
+        const t = translateSystemOneRequest('systemone', boxBody, 'upstream');
+        expect(t.body['questions']).toEqual({ btn: { type: 'box', instructions: 'Submit button' } });
+        expect(t.headers).toEqual({ 'TypeSafe-Danger-Zone-Images': 'true' });
+        expect(() => translateSystemOneRequest('openai', boxBody, 'gpt-6-luna')).toThrow(DecisionUnsupportedError);
+        expect(() => translateSystemOneRequest('gemini', boxBody, 'gemini-decision-1')).toThrow(DecisionUnsupportedError);
     });
 
     test('toSystemOneResponse is the inverse of parseDecisionResponse', () => {

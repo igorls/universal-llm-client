@@ -308,6 +308,79 @@ describe('state, images and refusals', () => {
         const vertex = new GoogleVertex();
         await expect(vertex.decide('x', QUESTIONS)).rejects.toBeInstanceOf(DecisionUnsupportedError);
     });
+
+    test('box questions are rejected as unsupported on OpenAI and Gemini and fail over blamelessly to System One', async () => {
+        const BOX_Q = { target: { type: 'box', target: 'the Save button' } } as const;
+        const BOX_REPLY = {
+            model: 'qwen4-35b',
+            answers: { target: { type: 'box', box: { top: 0.1, bottom: 0.2, left: 0.3, right: 0.4 }, confidence: 0.88 } },
+        };
+        const calls: string[] = [];
+        globalThis.fetch = (async (input: string | URL | Request) => {
+            const url = new URL(String(input));
+            if (!/\/(systemone|decisions)$/.test(url.pathname)) return Response.json({});
+            calls.push(url.host);
+            return Response.json(BOX_REPLY);
+        }) as typeof fetch;
+
+        const mixed = new AIModel({
+            model: 'unused',
+            retries: 0,
+            providers: [
+                { type: 'openai', apiKey: 'sk', model: 'gpt-6-luna', priority: 0 },
+                { type: 'google', apiKey: 'g', model: 'gemini-decision-1', priority: 1 },
+                { type: 'openai', url: 'http://ninfer.test:8010', model: 'qwen4-35b', priority: 2 },
+            ],
+        });
+        const result = await mixed.decide('Desktop', BOX_Q, { images: [PNG], boxConfidence: 'greedy_path' });
+        expect(calls).toEqual(['ninfer.test:8010']);
+        expect(result.answers.target.bbox2d).toEqual([300, 100, 400, 200]);
+        expect(mixed.getProviderStatus().map(status => [status.healthy, status.consecutiveFailures])).toEqual([
+            [true, 0],
+            [true, 0],
+            [true, 0],
+        ]);
+    });
+
+    test('TypeSafe supports box questions without NInfer extensions and OpenAI/Gemini accept binary Uint8Array images', async () => {
+        const pngBytes = new Uint8Array([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
+        const pngB64 = Buffer.from(pngBytes).toString('base64');
+        const tsCalls = serve({
+            model: 'jev-1.14.0',
+            answers: { btn: { type: 'box', box: { top: 0.2, bottom: 0.3, left: 0.4, right: 0.5 }, confidence: null } },
+        });
+        const tsResult = await ai({ type: 'typesafe', apiKey: 'k' }, 'jev-latest').decide(
+            'Screen',
+            { btn: { type: 'box', target: 'OK button' } },
+            { images: [PNG], readout: 'single', boxConfidence: 'none', promptCacheKey: 'ignored-on-typesafe' },
+        );
+        expect(tsCalls[0]!.headers['typesafe-danger-zone-images']).toBe('true');
+        expect(tsCalls[0]!.headers['x-prompt-cache-key']).toBeUndefined();
+        expect(tsCalls[0]!.body['policy']).toBeUndefined();
+        expect(tsCalls[0]!.body['questions']).toEqual({ btn: { type: 'box', instructions: 'OK button' } });
+        expect(tsResult.answers.btn.confidence).toBeNull();
+
+        const oa = serve(OPENAI_REPLY);
+        await ai({ type: 'openai', apiKey: 'k' }, 'gpt-6-luna').decide('Photo', QUESTIONS, { images: [pngBytes] });
+        expect(oa[0]!.body['input']).toEqual([
+            {
+                role: 'user',
+                content: [
+                    { type: 'input_text', text: 'Photo' },
+                    { type: 'input_image', image_url: `data:image/png;base64,${pngB64}` },
+                ],
+            },
+        ]);
+
+        const gm = serve(GEMINI_REPLY);
+        await ai({ type: 'google', apiKey: 'k' }, 'gemini-decision-1').decide('Photo', QUESTIONS, {
+            images: [{ data: pngBytes, reference: 'shot-1' }],
+        });
+        expect(gm[0]!.body['input']).toEqual([
+            { type: 'text', text: 'Photo' },
+            { type: 'image', data: pngB64, mime_type: 'image/png' },
+        ]);
+    });
 });
 
 class GoogleVertex extends GoogleClient {

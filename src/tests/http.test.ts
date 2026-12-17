@@ -133,6 +133,37 @@ describe('httpRequest', () => {
         for await (const chunk of httpStream('http://gpu.local/v1/chat/completions', { body: {} })) chunks.push(chunk);
         expect(chunks.join('')).toContain('ok');
     });
+
+    it('sends FormData bodies directly, strips Content-Type, and records tapBody', async () => {
+        const events: LlmHttpTapEvent[] = [];
+        setLlmHttpTap((event) => events.push(event));
+        let capturedInit: RequestInit | undefined;
+        globalThis.fetch = mock(async (_url: string | URL | Request, init?: RequestInit) => {
+            capturedInit = init;
+            return new Response(JSON.stringify({ ok: true }), { status: 200 });
+        }) as typeof fetch;
+
+        const form = new FormData();
+        form.append('request', new Blob(['{"model":"m"}'], { type: 'application/json' }), 'request.json');
+        await httpRequest('http://gpu.local/v1/systemone', {
+            method: 'POST',
+            headers: {
+                'Content-Type': 'application/json',
+                Authorization: 'Bearer sk-live',
+                'TypeSafe-Danger-Zone-Images': 'true',
+            },
+            body: form,
+            tapBody: { model: 'm', assets: { 'image-1': { part: 'image-1' } } },
+        });
+
+        expect(capturedInit?.body).toBe(form);
+        const sentHeaders = new Headers(capturedInit?.headers);
+        expect(sentHeaders.get('content-type')).toBeNull();
+        expect(sentHeaders.get('typesafe-danger-zone-images')).toBe('true');
+        expect(events[0]?.body).toEqual({ model: 'm', assets: { 'image-1': { part: 'image-1' } } });
+        expect(events[0]?.headers.Authorization).toBe('[redacted]');
+        expect(events[0]?.headers['Content-Type']).toBeUndefined();
+    });
 });
 
 describe('parseNDJSON', () => {

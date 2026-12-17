@@ -16,6 +16,8 @@ export interface HttpRequestOptions {
     method?: 'GET' | 'POST';
     headers?: Record<string, string>;
     body?: unknown;
+    /** Optional body recorded by the HTTP tap when `body` is binary/FormData. */
+    tapBody?: unknown;
     timeout?: number;
     signal?: AbortSignal;
     /** Transport for this request instead of the global `fetch` (a test double, a proxy-aware fetch). */
@@ -91,6 +93,14 @@ function redactHeaders(headers: Record<string, string>): Record<string, string> 
     return out;
 }
 
+function stripContentType(headers: Record<string, string>): Record<string, string> {
+    const out: Record<string, string> = {};
+    for (const [key, value] of Object.entries(headers)) {
+        if (key.toLowerCase() !== 'content-type') out[key] = value;
+    }
+    return out;
+}
+
 function emitTap(event: LlmHttpTapEvent): void {
     if (!llmHttpTap) return;
     try {
@@ -125,8 +135,15 @@ export async function httpRequest<T = unknown>(
     url: string,
     options: HttpRequestOptions = {},
 ): Promise<HttpResponse<T>> {
-    const { method = 'GET', headers = {}, body, timeout = 30000, signal } = options;
+    const { method = 'GET', headers = {}, body, tapBody, timeout = 30000, signal } = options;
     const transport = options.fetch ?? fetch;
+    const isFormData = typeof FormData !== 'undefined' && body instanceof FormData;
+    const outboundHeaders = isFormData
+        ? stripContentType(headers)
+        : {
+            'Content-Type': 'application/json',
+            ...headers,
+        };
     const tapId = newTapId();
     const started = Date.now();
     emitTap({
@@ -136,8 +153,8 @@ export async function httpRequest<T = unknown>(
         stream: false,
         method,
         url: redactUrl(url),
-        headers: redactHeaders(headers),
-        body,
+        headers: redactHeaders(isFormData ? outboundHeaders : headers),
+        body: tapBody !== undefined ? tapBody : body,
     });
 
     const controller = new AbortController();
@@ -151,11 +168,8 @@ export async function httpRequest<T = unknown>(
     try {
         const response = await transport(url, {
             method,
-            headers: {
-                'Content-Type': 'application/json',
-                ...headers,
-            },
-            body: body ? JSON.stringify(body) : undefined,
+            headers: outboundHeaders,
+            body: body === undefined ? undefined : isFormData ? body : JSON.stringify(body),
             signal: combinedSignal,
         });
 

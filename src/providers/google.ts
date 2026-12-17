@@ -43,6 +43,7 @@ import type { Auditor } from '../auditor.js';
 import type { EmbeddingBatchRequest, EmbeddingBatchResponse, EmbeddingTask } from '../embeddings.js';
 import { LLMHttpError } from '../errors.js';
 import {
+    assertDecisionQuestions,
     DecisionContextLimitError,
     DecisionUnsupportedError,
     isDecisionContextLimit,
@@ -564,6 +565,7 @@ export class GoogleClient extends BaseLLMClient {
         options?: DecideOptions,
     ): Promise<DecisionResult<Questions>> {
         if (this.isVertex) throw new DecisionUnsupportedError('vertex');
+        assertDecisionQuestions(questions);
         const model = options?.model ?? this.options.model;
         try {
             const response = await httpRequest<unknown>(GEMINI_DECISIONS_URL, {

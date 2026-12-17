@@ -22,6 +22,7 @@ import {
 import { extractGemmaThoughtChannels, stripGemmaChannelMarkers } from '../gemma-channel.js';
 import { LLMHttpError, LLMProviderError, extractProviderErrorMessage } from '../errors.js';
 import {
+    assertDecisionQuestions,
     DecisionContextLimitError,
     isDecisionContextLimit,
     parseDecisionResponse,
@@ -30,6 +31,7 @@ import {
     type DecisionResult,
     type DecisionState,
 } from '../decision.js';
+import { decisionImageToBase64, serializeSystemOneQuestions } from '../decision-protocols.js';
 import { StreamLoopGuard } from '../stream-guard.js';
 import type {
     LLMClientOptions,
@@ -559,8 +561,10 @@ export class OllamaClient extends BaseLLMClient {
         questions: Questions,
         options?: DecideOptions,
     ): Promise<DecisionResult<Questions>> {
+        assertDecisionQuestions(questions);
         const url = `${this.options.url.replace(/\/+$/, '')}/v1/systemone`;
         const keepAlive = this.options.defaultParameters?.['keep_alive'];
+        const images = options?.images?.map(image => decisionImageToBase64(image).base64);
         try {
             const response = await httpRequest<unknown>(url, {
                 method: 'POST',
@@ -568,8 +572,8 @@ export class OllamaClient extends BaseLLMClient {
                 body: {
                     model: options?.model ?? this.options.model,
                     state,
-                    questions,
-                    ...(options?.images?.length ? { images: options.images } : {}),
+                    questions: serializeSystemOneQuestions(questions),
+                    ...(images?.length ? { images } : {}),
                     ...(keepAlive !== undefined ? { keep_alive: keepAlive } : {}),
                 },
                 timeout: options?.timeout ?? this.options.timeout ?? 30000,

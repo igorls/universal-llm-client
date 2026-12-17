@@ -15,6 +15,7 @@ import {
     DecisionUnsupportedError,
     isDecisionContextLimit,
     parseDecisionResponse,
+    toSystemOneResponse,
 } from '../decision.js';
 
 const QUESTIONS = {
@@ -53,6 +54,7 @@ interface Call {
     readonly url: string;
     readonly headers: Record<string, string>;
     readonly body: Record<string, unknown>;
+    readonly formData?: FormData;
 }
 
 const realFetch = globalThis.fetch;
@@ -70,10 +72,26 @@ function hosts(replies: Record<string, unknown>): Call[] {
     globalThis.fetch = (async (input: string | URL | Request, init?: RequestInit) => {
         const url = String(input);
         if (!url.includes('/systemone')) return Response.json({});
+        let parsedBody: Record<string, unknown>;
+        let formData: FormData | undefined;
+        if (init?.body instanceof FormData) {
+            formData = init.body;
+            const requestPart = formData.get('request');
+            const text =
+                typeof requestPart === 'string'
+                    ? requestPart
+                    : requestPart instanceof Blob
+                        ? await requestPart.text()
+                        : '{}';
+            parsedBody = JSON.parse(text);
+        } else {
+            parsedBody = JSON.parse(String(init?.body));
+        }
         calls.push({
             url,
             headers: Object.fromEntries(new Headers(init?.headers).entries()),
-            body: JSON.parse(String(init?.body)),
+            body: parsedBody,
+            ...(formData ? { formData } : {}),
         });
         if (init?.signal?.aborted) throw new DOMException('aborted', 'AbortError');
         const reply = replies[new URL(url).host];
@@ -393,5 +411,302 @@ describe('failure disposition', () => {
             retry: true,
             cooldown: false,
         });
+    });
+});
+
+describe('NInfer System One images & multipart transport', () => {
+    const PNG_B64 = 'iVBORw0KGgo=';
+    const JPEG_B64 = '/9j/4AAQ';
+    const PNG_BYTES = new Uint8Array([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
+    const JPEG_BYTES = new Uint8Array([0xff, 0xd8, 0xff, 0xe0, 0x00, 0x10]);
+
+    test('systemone sends TypeSafe assets and TypeSafe-Danger-Zone-Images header instead of top-level images', async () => {
+        const calls = hosts({ 'ninfer.test': body() });
+        await model([{ type: 'openai', url: 'http://ninfer.test', apiKey: 'k' }]).decide(
+            'Inspect this screen',
+            QUESTIONS,
+            {
+                images: [PNG_B64, `data:image/jpeg;base64,${JPEG_B64}`],
+                extraBody: { images: ['legacy-ignored'] },
+            },
+        );
+        expect(calls).toHaveLength(1);
+        expect(calls[0]!.headers['typesafe-danger-zone-images']).toBe('true');
+        expect(calls[0]!.headers['content-type']).toBe('application/json');
+        expect(Object.hasOwn(calls[0]!.body, 'images')).toBe(false);
+        expect(calls[0]!.body['state']).toBe('Inspect this screen\n\nimage-1\nimage-2');
+        expect(calls[0]!.body['assets']).toEqual({
+            'image-1': { type: 'image', format: 'png', data_base64: PNG_B64 },
+            'image-2': { type: 'image', format: 'jpeg', data_base64: JPEG_B64 },
+        });
+    });
+
+    test('named asset already referenced in state or question instructions is not duplicated', async () => {
+        const calls = hosts({ 'ninfer.test': body() });
+        await model([{ type: 'openai', url: 'http://ninfer.test' }]).decide(
+            { desktop: 'screen-1', title: 'Browser' },
+            QUESTIONS,
+            {
+                images: [{ data: PNG_B64, reference: 'screen-1' }],
+            },
+        );
+        expect(calls[0]!.body['state']).toEqual({ desktop: 'screen-1', title: 'Browser' });
+        expect(calls[0]!.body['assets']).toEqual({
+            'screen-1': { type: 'image', format: 'png', data_base64: PNG_B64 },
+        });
+
+        // Object keys stay text in NInfer, so a reference appearing only as a key must still be embedded.
+        await model([{ type: 'openai', url: 'http://ninfer.test' }]).decide(
+            { 'screen-1': 'no ref in value' },
+            QUESTIONS,
+            {
+                images: [{ data: PNG_B64, reference: 'screen-1' }],
+            },
+        );
+        expect(calls[1]!.body['state']).toEqual({ state: { 'screen-1': 'no ref in value' }, images: ['screen-1'] });
+    });
+
+    test('raw binary Uint8Array / ArrayBuffer images use multipart/form-data without Content-Type: application/json', async () => {
+        const calls = hosts({ 'ninfer.test': body() });
+        await model([{ type: 'openai', url: 'http://ninfer.test', apiKey: 'k' }]).decide(
+            'Screenshot',
+            QUESTIONS,
+            {
+                images: [PNG_BYTES, JPEG_BYTES.buffer],
+            },
+        );
+        expect(calls).toHaveLength(1);
+        const call = calls[0]!;
+        expect(call.formData).toBeInstanceOf(FormData);
+        expect(call.headers['typesafe-danger-zone-images']).toBe('true');
+        expect(call.headers['authorization']).toBe('Bearer k');
+        // Content-Type must be omitted so fetch sets multipart/form-data with its boundary.
+        expect(call.headers['content-type']).toBeUndefined();
+        expect(Object.hasOwn(call.body, 'images')).toBe(false);
+        expect(call.body['state']).toBe('Screenshot\n\nimage-1\nimage-2');
+        expect(call.body['assets']).toEqual({
+            'image-1': { type: 'image', format: 'png', part: 'image-1' },
+            'image-2': { type: 'image', format: 'jpg', part: 'image-2' },
+        });
+
+        const part1 = call.formData!.get('image-1') as Blob;
+        const part2 = call.formData!.get('image-2') as Blob;
+        expect(part1.type).toBe('image/png');
+        expect(new Uint8Array(await part1.arrayBuffer())).toEqual(PNG_BYTES);
+        expect(part2.type).toBe('image/jpeg');
+        expect(new Uint8Array(await part2.arrayBuffer())).toEqual(JPEG_BYTES);
+    });
+
+    test('multipart avoids colliding with the reserved "request" part name', async () => {
+        const calls = hosts({ 'ninfer.test': body() });
+        await model([{ type: 'openai', url: 'http://ninfer.test' }]).decide('See request', QUESTIONS, {
+            images: [{ data: PNG_BYTES, reference: 'request' }],
+        });
+        expect(calls[0]!.formData).toBeInstanceOf(FormData);
+        expect(calls[0]!.body['assets']).toEqual({
+            request: { type: 'image', format: 'png', part: 'asset-1' },
+        });
+        const uploaded = calls[0]!.formData!.get('asset-1') as Blob;
+        expect(new Uint8Array(await uploaded.arrayBuffer())).toEqual(PNG_BYTES);
+    });
+
+    test('imageTransport forces json or multipart explicitly', async () => {
+        const calls = hosts({ 'ninfer.test': body() });
+        await model([{ type: 'openai', url: 'http://ninfer.test' }]).decide('JSON bytes', QUESTIONS, {
+            images: [PNG_BYTES],
+            imageTransport: 'json',
+        });
+        expect(calls[0]!.formData).toBeUndefined();
+        expect(calls[0]!.body['assets']).toEqual({
+            'image-1': { type: 'image', format: 'png', data_base64: Buffer.from(PNG_BYTES).toString('base64') },
+        });
+
+        await model([{ type: 'openai', url: 'http://ninfer.test' }]).decide('Multipart b64', QUESTIONS, {
+            images: [PNG_B64],
+            imageTransport: 'multipart',
+        });
+        expect(calls[1]!.formData).toBeInstanceOf(FormData);
+        const part = calls[1]!.formData!.get('image-1') as Blob;
+        expect(new Uint8Array(await part.arrayBuffer())).toEqual(new Uint8Array(Buffer.from(PNG_B64, 'base64')));
+    });
+
+    test('Ollama still receives plain base64 strings when given binary Uint8Array images', async () => {
+        const calls = hosts({ 'ollama.test:11434': body() });
+        await model([{ type: 'ollama', url: 'http://ollama.test:11434' }]).decide('state', QUESTIONS, {
+            images: [PNG_BYTES],
+        });
+        expect(calls[0]!.body['images']).toEqual([Buffer.from(PNG_BYTES).toString('base64')]);
+    });
+
+    test('duplicate or empty image asset references reject before sending', async () => {
+        const calls = hosts({ 'ninfer.test': body() });
+        const ai = model([{ type: 'openai', url: 'http://ninfer.test' }]);
+        await expect(
+            ai.decide('state', QUESTIONS, {
+                images: [
+                    { data: PNG_B64, reference: 'dup' },
+                    { data: JPEG_B64, reference: 'dup' },
+                ],
+            }),
+        ).rejects.toThrow(/Duplicate image asset reference/);
+        await expect(
+            ai.decide('state', QUESTIONS, { images: [{ data: PNG_B64, reference: '   ' }] }),
+        ).rejects.toThrow(/must not be empty/);
+        expect(calls).toHaveLength(0);
+    });
+});
+
+describe('box questions, policy, and X-Prompt-Cache-Key', () => {
+    const BOX_QUESTIONS = {
+        submit: { type: 'box', target: 'the blue Submit button' },
+        close: { type: 'box', instructions: 'the window close X icon' },
+        main: { type: 'box' },
+    } as const;
+
+    const BOX_REPLY = {
+        model: 'qwen4-35b',
+        answers: {
+            submit: { type: 'box', box: { top: 0.4, bottom: 0.5, left: 0.25, right: 0.35 }, confidence: 0.91 },
+            close: { type: 'box', box: { top: 0.01, bottom: 0.04, left: 0.96, right: 0.99 }, confidence: null },
+            main: { type: 'box', box: { top: 0.125, bottom: 0.875, left: 0.1, right: 0.9 }, confidence: 0.5 },
+        },
+        usage: { input_tokens: 1800, output_tokens: 0, vision_tokens: 1620 },
+    };
+
+    test('serializes box questions (mapping target -> instructions), policy, readout, boxConfidence, and X-Prompt-Cache-Key', async () => {
+        const calls = hosts({ 'ninfer.test': BOX_REPLY });
+        const result = await model([{ type: 'openai', url: 'http://ninfer.test', apiKey: 'k' }]).decide(
+            'Desktop frame screen-1',
+            BOX_QUESTIONS,
+            {
+                images: [{ data: 'iVBORw0KGgo=', reference: 'screen-1' }],
+                readout: 'single',
+                boxConfidence: 'greedy_path',
+                promptCacheKey: 'desktop-voice-frame-7',
+                temperature: 0.5,
+                policy: { reasoningBudget: 0, escalateEntropy: 0.4, answerWeight: 0.75 },
+            },
+        );
+
+        expect(calls).toHaveLength(1);
+        const call = calls[0]!;
+        expect(call.headers['typesafe-danger-zone-images']).toBe('true');
+        expect(call.headers['x-prompt-cache-key']).toBe('desktop-voice-frame-7');
+        expect(call.body).toEqual({
+            model: 'decider',
+            state: 'Desktop frame screen-1',
+            temperature: 0.5,
+            questions: {
+                submit: { type: 'box', instructions: 'the blue Submit button' },
+                close: { type: 'box', instructions: 'the window close X icon' },
+                main: { type: 'box' },
+            },
+            assets: {
+                'screen-1': { type: 'image', format: 'png', data_base64: 'iVBORw0KGgo=' },
+            },
+            policy: {
+                readout: 'single',
+                box_confidence: 'greedy_path',
+                reasoning_budget: 0,
+                escalate_entropy: 0.4,
+                answer_weight: 0.75,
+            },
+        });
+
+        expect(result.answers.submit).toEqual({
+            type: 'box',
+            box: { top: 0.4, bottom: 0.5, left: 0.25, right: 0.35 },
+            bbox2d: [250, 400, 350, 500],
+            confidence: 0.91,
+        });
+        expect(result.answers.close).toEqual({
+            type: 'box',
+            box: { top: 0.01, bottom: 0.04, left: 0.96, right: 0.99 },
+            bbox2d: [960, 10, 990, 40],
+            confidence: null,
+        });
+        expect(result.answers.main.bbox2d).toEqual([100, 125, 900, 875]);
+        // Compile-time check: confidence is nullable, bbox2d is a 4-tuple.
+        const conf: number | null = result.answers.close.confidence;
+        const [x1, y1, x2, y2]: readonly [number, number, number, number] = result.answers.submit.bbox2d;
+        expect([conf, x1, y1, x2, y2]).toEqual([null, 250, 400, 350, 500]);
+    });
+
+    test.each(['tree', 'greedy_path', 'none'] as const)(
+        'boxConfidence=%s maps to policy.box_confidence without adding extra keys',
+        async mode => {
+            const calls = hosts({ 'ninfer.test': BOX_REPLY });
+            await model([{ type: 'openai', url: 'http://ninfer.test' }]).decide('screen-1', BOX_QUESTIONS, {
+                images: [{ data: 'iVBORw0KGgo=', reference: 'screen-1' }],
+                boxConfidence: mode,
+            });
+            expect(calls[0]!.body['policy']).toEqual({ box_confidence: mode });
+        },
+    );
+
+    test('policy and readout merge with extraBody.policy with typed options winning; empty policy is omitted', async () => {
+        const calls = hosts({ 'ninfer.test': body() });
+        await model([{ type: 'openai', url: 'http://ninfer.test' }]).decide('text', QUESTIONS, {
+            readout: 'single',
+            extraBody: { policy: { readout: 'averaged', reasoning_budget: 128 }, temperature: 2 },
+            temperature: 0.8,
+            promptCacheKey: '   ',
+        });
+        expect(calls[0]!.body['policy']).toEqual({ readout: 'single', reasoning_budget: 128 });
+        expect(calls[0]!.body['temperature']).toBe(0.8);
+        expect(calls[0]!.headers['x-prompt-cache-key']).toBeUndefined();
+
+        await model([{ type: 'openai', url: 'http://ninfer.test' }]).decide('text', QUESTIONS);
+        expect(Object.hasOwn(calls[1]!.body, 'policy')).toBe(false);
+    });
+
+    test('box questions set TypeSafe-Danger-Zone-Images even when assets come from extraBody', async () => {
+        const calls = hosts({ 'ninfer.test': BOX_REPLY });
+        await model([{ type: 'openai', url: 'http://ninfer.test' }]).decide('img', BOX_QUESTIONS, {
+            extraBody: { assets: { img: { type: 'image', format: 'png', data_base64: 'iVBORw0KGgo=' } } },
+        });
+        expect(calls[0]!.headers['typesafe-danger-zone-images']).toBe('true');
+    });
+
+    test('more than 64 box questions is rejected before anything is sent', async () => {
+        const calls = hosts({ 'ninfer.test': BOX_REPLY });
+        const tooMany = Object.fromEntries(
+            Array.from({ length: 65 }, (_, i) => [`b${i}`, { type: 'box' as const, target: `item ${i}` }]),
+        );
+        await expect(model([{ type: 'openai', url: 'http://ninfer.test' }]).decide('s', tooMany)).rejects.toThrow(
+            /at most 64 box questions/,
+        );
+        expect(calls).toHaveLength(0);
+    });
+
+    test.each([
+        ['missing box object', { type: 'box', confidence: 0.5 }],
+        ['wrong answer type', { type: 'noul', box: { top: 0.1, bottom: 0.2, left: 0.1, right: 0.2 }, confidence: 0.5 }],
+        ['left >= right', { type: 'box', box: { top: 0.1, bottom: 0.2, left: 0.5, right: 0.5 }, confidence: 0.5 }],
+        ['top >= bottom', { type: 'box', box: { top: 0.6, bottom: 0.2, left: 0.1, right: 0.5 }, confidence: 0.5 }],
+        ['out-of-range edge', { type: 'box', box: { top: -0.1, bottom: 0.2, left: 0.1, right: 0.5 }, confidence: 0.5 }],
+        ['edge > 1', { type: 'box', box: { top: 0.1, bottom: 1.01, left: 0.1, right: 0.5 }, confidence: 0.5 }],
+        ['confidence > 1', { type: 'box', box: { top: 0.1, bottom: 0.2, left: 0.1, right: 0.5 }, confidence: 1.2 }],
+        ['confidence undefined', { type: 'box', box: { top: 0.1, bottom: 0.2, left: 0.1, right: 0.5 } }],
+    ])('malformed box answer (%s) throws DecisionResponseError with answer="box"', (_label, badAnswer) => {
+        const err = (() => {
+            try {
+                parseDecisionResponse(
+                    { b: { type: 'box', target: 'x' } },
+                    { answers: { b: badAnswer } },
+                    'http://ninfer.test',
+                );
+                return null;
+            } catch (caught) {
+                return caught;
+            }
+        })();
+        expect(err).toBeInstanceOf(DecisionResponseError);
+        expect((err as DecisionResponseError).answer).toBe('box');
+    });
+
+    test('toSystemOneResponse round-trips box answers including confidence: null', () => {
+        const parsed = parseDecisionResponse(BOX_QUESTIONS, BOX_REPLY, 'http://ninfer.test');
+        expect(toSystemOneResponse(BOX_QUESTIONS, parsed)).toEqual(BOX_REPLY);
     });
 });
