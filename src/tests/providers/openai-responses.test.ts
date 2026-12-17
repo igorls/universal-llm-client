@@ -389,7 +389,7 @@ describe('ResponsesClient', () => {
     // ========================================================================
 
     describe('message → input mapping', () => {
-        test('hoists system messages into instructions', async () => {
+        test('hoists system messages into instructions on the ChatGPT backend', async () => {
             const cap = mockSSE(TEXT_STREAM);
             await createClient().chat([
                 { role: 'system', content: 'You are terse.' },
@@ -416,6 +416,97 @@ describe('ResponsesClient', () => {
                 { type: 'message', role: 'developer', content: [{ type: 'input_text', text: 'BentoKit prompt' }] },
                 { type: 'message', role: 'user', content: [{ type: 'input_text', text: 'hi' }] },
             ]);
+        });
+
+        describe('system prompt placement', () => {
+            const PUBLIC_API = { url: 'https://api.openai.com/v1', model: 'gpt-6.2-sol' };
+            const developer = (text: string) => ({
+                type: 'message',
+                role: 'developer',
+                content: [{ type: 'input_text', text }],
+            });
+            const user = (text: string) => ({ type: 'message', role: 'user', content: [{ type: 'input_text', text }] });
+
+            // From GPT-6.2 on, the public API appends top-level instructions
+            // after `input`, where they are never cached and are billed in full
+            // on every request; a leading developer message is cacheable.
+            test('on the public API the system prompt is the first developer item, not instructions', async () => {
+                const cap = mockSSE(TEXT_STREAM);
+                await createClient(PUBLIC_API).chat([
+                    { role: 'system', content: 'You are terse.' },
+                    { role: 'user', content: 'hi' },
+                ]);
+
+                expect(cap.body['instructions']).toBeUndefined();
+                expect(cap.body['input']).toEqual([developer('You are terse.'), user('hi')]);
+            });
+
+            test('on the public API each system message keeps its place in the conversation', async () => {
+                const cap = mockSSE(TEXT_STREAM);
+                await createClient(PUBLIC_API).chat([
+                    { role: 'system', content: 'Stable prompt.' },
+                    { role: 'user', content: 'a' },
+                    { role: 'system', content: 'Late note.' },
+                    { role: 'user', content: 'b' },
+                ]);
+
+                expect(cap.body['instructions']).toBeUndefined();
+                expect(cap.body['input']).toEqual([
+                    developer('Stable prompt.'),
+                    user('a'),
+                    developer('Late note.'),
+                    user('b'),
+                ]);
+            });
+
+            test('a follow-up request starts with the same items as the one before it', async () => {
+                const first = mockSSE(TEXT_STREAM);
+                const client = createClient(PUBLIC_API);
+                await client.chat([
+                    { role: 'system', content: 'Stable prompt.' },
+                    { role: 'user', content: 'a' },
+                ]);
+                const firstInput = first.body['input'] as unknown[];
+
+                const second = mockSSE(TEXT_STREAM);
+                await client.chat([
+                    { role: 'system', content: 'Stable prompt.' },
+                    { role: 'user', content: 'a' },
+                    { role: 'assistant', content: 'b' },
+                    { role: 'user', content: 'c' },
+                ]);
+
+                expect((second.body['input'] as unknown[]).slice(0, firstInput.length)).toEqual(firstInput);
+            });
+
+            test('an explicit placement wins over the endpoint default', async () => {
+                const hoisted = mockSSE(TEXT_STREAM);
+                await createClient({ ...PUBLIC_API, systemPromptPlacement: 'instructions' }).chat([
+                    { role: 'system', content: 'P' },
+                    { role: 'user', content: 'hi' },
+                ]);
+                expect(hoisted.body['instructions']).toBe('P');
+                expect(hoisted.body['input']).toEqual([user('hi')]);
+
+                const inline = mockSSE(TEXT_STREAM);
+                await createClient({ systemPromptPlacement: 'developer' }).chat([
+                    { role: 'system', content: 'P' },
+                    { role: 'user', content: 'hi' },
+                ]);
+                expect(inline.body['instructions']).toBeUndefined();
+                expect(inline.body['input']).toEqual([developer('P'), user('hi')]);
+            });
+
+            test('an instructions override still takes the top-level slot on the public API', async () => {
+                const cap = mockSSE(TEXT_STREAM);
+                await createClient({ ...PUBLIC_API, instructions: 'OVERRIDE' }).chat([
+                    { role: 'system', content: 'P' },
+                    { role: 'user', content: 'hi' },
+                ]);
+
+                expect(cap.body['instructions']).toBe('OVERRIDE');
+                expect(cap.body['input']).toEqual([developer('P'), user('hi')]);
+            });
         });
 
         test('assistant text uses output_text, user text uses input_text', async () => {

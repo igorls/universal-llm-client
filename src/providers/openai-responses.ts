@@ -6,7 +6,8 @@
  *
  * Why a separate client rather than a flag on the existing one: the wire
  * formats share nothing that matters. Messages become `input` ITEMS, the
- * system prompt becomes a top-level `instructions` string, tool schemas are
+ * system prompt becomes a top-level `instructions` string or a `developer`
+ * item (see `systemPromptPlacement`), tool schemas are
  * flat instead of nested under `function`, reasoning is a first-class item
  * that must be echoed back, and the stream is a typed event feed rather than
  * `choices[].delta`. Bolting that onto the 1600-line chat/completions client
@@ -84,6 +85,19 @@ export interface ResponsesClientOptions extends LLMClientOptions {
      * prompt ride along as a developer item.
      */
     readonly instructions?: string;
+    /**
+     * Where `system` messages go when no `instructions` override is set.
+     * `'instructions'` joins them into the top-level `instructions` string.
+     * `'developer'` keeps each one as a `developer` input item where it stood.
+     *
+     * Defaults to `'developer'` on `api.openai.com`. OpenAI's prompt caching
+     * guide says that from GPT-6.2 on, top-level instructions are appended
+     * after `input`, outside every cache breakpoint, and billed at the
+     * uncached rate on every request, while a developer message at the start
+     * of `input` is part of the reusable prefix. Every other endpoint, the
+     * ChatGPT backend included, defaults to `'instructions'`.
+     */
+    readonly systemPromptPlacement?: 'instructions' | 'developer';
     /** `originator` header. The ChatGPT backend expects `codex_cli_rs`. */
     readonly originator?: string;
     /** Stable id sent as `session_id` + `conversation_id` — drives prompt caching. */
@@ -304,15 +318,20 @@ export class ResponsesClient extends BaseLLMClient {
      */
     private toInput(messages: LLMChatMessage[]): { input: ResponsesInputItem[]; instructions?: string } {
         const override = this.responsesOptions.instructions;
+        const placement =
+            this.responsesOptions.systemPromptPlacement
+            ?? (isPublicOpenAI(this.responsesOptions.url) ? 'developer' : 'instructions');
+        const hoist = !override && placement === 'instructions';
         const hoisted: string[] = [];
         const input: ResponsesInputItem[] = [];
 
         for (const message of messages) {
             if (message.role === 'system') {
-                // No override: the system prompt IS the instructions (hoisted, in
-                // order). With an override, it stays inline as a developer item so
-                // the caller's prompt is not silently dropped.
-                if (!override) {
+                // Hoisted: the system prompt IS the instructions, in order.
+                // Otherwise it stays inline as a developer item: so an override
+                // does not silently drop the caller's prompt, or so the prompt
+                // stays in the cacheable prefix (see `systemPromptPlacement`).
+                if (hoist) {
                     const text =
                         typeof message.content === 'string'
                             ? message.content
