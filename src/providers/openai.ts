@@ -651,8 +651,11 @@ const LITTLE_ENDIAN = new Uint8Array(new Uint32Array([1]).buffer)[0] === 1;
 
 /** The OpenAI base64 wire representation is a packed array of little-endian IEEE-754 float32 values. */
 function decodeEmbedding(encoded: string): Float32Array {
-    const bytes = typeof Uint8Array.fromBase64 === 'function'
-        ? Uint8Array.fromBase64(encoded)
+    // `Uint8Array.fromBase64` is newer than the TypeScript library this package
+    // builds against, so it is read through a local type.
+    const native = (Uint8Array as unknown as { fromBase64?: (encoded: string) => Uint8Array }).fromBase64;
+    const bytes = typeof native === 'function'
+        ? native.call(Uint8Array, encoded)
         : Uint8Array.from(atob(encoded), c => c.charCodeAt(0));
     if (bytes.length === 0 || bytes.length % 4 !== 0) throw new Error('Invalid base64 embedding byte length');
     const values = new Float32Array(bytes.buffer, bytes.byteOffset, bytes.length / 4);
