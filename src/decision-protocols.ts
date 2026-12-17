@@ -121,7 +121,7 @@ function stripDataUri(input: string): { base64: string; mime?: string; format?: 
                 : subtype === 'jpeg'
                     ? 'jpeg'
                     : undefined;
-    return { base64, mime, format };
+    return { base64, mime, ...(format ? { format } : {}) };
 }
 
 function detectImageFormatFromBytes(bytes: Uint8Array): DecisionImageFormat {
@@ -352,9 +352,9 @@ function embedMissingImageReferences(
 }
 
 function buildDecisionPolicyWire(options?: {
-    readonly policy?: DecisionPolicy;
-    readonly readout?: DecisionReadout;
-    readonly boxConfidence?: DecisionBoxConfidence;
+    readonly policy?: DecisionPolicy | undefined;
+    readonly readout?: DecisionReadout | undefined;
+    readonly boxConfidence?: DecisionBoxConfidence | undefined;
     readonly extraPolicy?: unknown;
 }): Record<string, unknown> | undefined {
     const out: Record<string, unknown> = {};
