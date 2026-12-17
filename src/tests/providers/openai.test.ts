@@ -2613,7 +2613,7 @@ describe('OpenAICompatibleClient output token parameter', () => {
 
         // 2. Other strict hosted gateways use max_completion_tokens for known OpenAI reasoning & catalog models,
         //    and keep max_tokens for third-party or unknown models.
-        for (const model of ['o1', 'o3-mini', 'gpt-5', 'gpt-6-luna', 'gpt-6-luna:medium', 'gpt-6.2-sol']) {
+        for (const model of ['o1', 'o3-mini', 'gpt-5', 'gpt-6-luna', 'gpt-6-luna:medium', 'gpt-6.2-sol', 'gpt-6.3-astra', 'gpt-6-sol', 'gpt-6.1-terra-healthcare']) {
             expect(openAIOutputTokenParam('https://openrouter.ai/api/v1', model)).toBe('max_completion_tokens');
         }
         expect(openAIOutputTokenParam('https://openrouter.ai/api/v1', 'unknown-vendor-model')).toBe('max_tokens');
@@ -2626,32 +2626,66 @@ describe('OpenAICompatibleClient output token parameter', () => {
         expect(openAIOutputTokenParam(undefined, 'gpt-6-luna')).toBe('max_tokens');
     });
 
-    test('current public OpenAI Chat Completions models (gpt-6-luna, gpt-6.1-terra) send max_completion_tokens without stripping temperature', async () => {
-        for (const model of ['gpt-6-luna', 'gpt-6.1-terra']) {
+    test('gpt-6-luna, gpt-6-sol and gpt-6.1-terra use /v1/responses on api.openai.com, with tools or a temperature', async () => {
+        for (const model of ['gpt-6-luna', 'gpt-6-sol', 'gpt-6.1-terra']) {
             const calls = captureRequests();
-            const client = createClient({ model, url: 'https://api.openai.com/v1' });
+            const client = createClient({ model, url: 'https://api.openai.com/v1', apiKey: 'fixture' });
 
+            // Chat Completions rejects both of these for a reasoning model:
+            // function tools, and a temperature other than the default.
             await client.chat([{ role: 'user', content: 'hi' }], { maxTokens: 512, temperature: 0.7, tools: [sampleTool] });
             await drainStream(client.chatStream([{ role: 'user', content: 'hi' }], { maxTokens: 256, temperature: 0.4 }));
 
             expect(calls).toHaveLength(2);
-            expect(calls[0]!.url).toBe('https://api.openai.com/v1/chat/completions');
-            expect(calls[0]!.body!['max_completion_tokens']).toBe(512);
-            expect(calls[0]!.body!['max_tokens']).toBeUndefined();
-            expect(calls[0]!.body!['temperature']).toBe(0.7);
-            expect(calls[0]!.body!['reasoning_effort']).toBeUndefined();
+            for (const [index, cap] of [512, 256].entries()) {
+                expect(calls[index]!.url).toBe('https://api.openai.com/v1/responses');
+                expect(calls[index]!.body!['max_output_tokens']).toBe(cap);
+                expect(calls[index]!.body!['max_completion_tokens']).toBeUndefined();
+                expect(calls[index]!.body!['max_tokens']).toBeUndefined();
+                expect(calls[index]!.body!['temperature']).toBeUndefined();
+            }
 
-            expect(calls[1]!.url).toBe('https://api.openai.com/v1/chat/completions');
-            expect(calls[1]!.body!['max_completion_tokens']).toBe(256);
-            expect(calls[1]!.body!['max_tokens']).toBeUndefined();
-            expect(calls[1]!.body!['temperature']).toBe(0.4);
+            // Another host that serves the same id keeps its Chat Completions wire.
+            const gatewayCalls = captureRequests();
+            const gateway = createClient({ model, url: 'https://openrouter.ai/api/v1' });
+            await gateway.chat([{ role: 'user', content: 'hi' }], { maxTokens: 512, temperature: 0.7 });
+            expect(gatewayCalls[0]!.url).toBe('https://openrouter.ai/api/v1/chat/completions');
+            expect(gatewayCalls[0]!.body!['max_completion_tokens']).toBe(512);
+            expect(gatewayCalls[0]!.body!['temperature']).toBe(0.7);
         }
+    });
+
+    test('an output cap under a legacy name follows a published GPT-6 model onto /v1/responses', async () => {
+        const hi = [{ role: 'user' as const, content: 'hi' }];
+        const calls = captureRequests();
+        const client = createClient({
+            model: 'gpt-6-luna',
+            url: 'https://api.openai.com/v1',
+            apiKey: 'fixture',
+            defaultParameters: { max_tokens: 768 },
+        });
+
+        await client.chat(hi);
+        await client.chat(hi, { parameters: { max_tokens: 300 } });
+        await client.chat(hi, { parameters: { max_tokens: 300, max_completion_tokens: 150 } });
+        // Same order as on Chat Completions: a raw parameter wins over maxTokens.
+        await client.chat(hi, { maxTokens: 64, parameters: { max_tokens: 300 } });
+        expect(calls.map((call) => call.body!['max_output_tokens'])).toEqual([768, 300, 150, 300]);
+
+        const aliasCalls = captureRequests();
+        const aliased = createClient({ model: 'gpt-6.2-sol', url: 'https://api.openai.com/v1', apiKey: 'fixture' });
+        await aliased.chat(hi, { parameters: { num_predict: 1024 } });
+        await aliased.chat(hi, { maxTokens: 64, parameters: { num_predict: 1024 } });
+        // Ollama's unbounded sentinel has no finite equivalent.
+        await aliased.chat(hi, { parameters: { num_predict: -1 } });
+        await drainStream(aliased.chatStream(hi, { parameters: { num_predict: 2048 } }));
+        expect(aliasCalls.map((call) => call.body!['max_output_tokens'])).toEqual([1024, 64, undefined, 2048]);
     });
 
     test('promotes legacy parameters.max_tokens and defaultParameters.max_tokens to max_completion_tokens on api.openai.com', async () => {
         const calls = captureRequests();
         const client = createClient({
-            model: 'gpt-6-luna',
+            model: 'gpt-4o',
             url: 'https://api.openai.com/v1',
             defaultParameters: { max_tokens: 768 },
         });
@@ -2670,9 +2704,9 @@ describe('OpenAICompatibleClient output token parameter', () => {
         expect(calls[2]!.body!['max_tokens']).toBeUndefined();
     });
 
-    test('applyDefaultOutputBound emits max_completion_tokens (not max_tokens) on api.openai.com for gpt-6-luna', async () => {
-        const calls = captureRequests([{ id: 'gpt-6-luna', max_model_len: 32_768 }]);
-        const client = createClient({ model: 'gpt-6-luna', url: 'https://api.openai.com/v1' });
+    test('applyDefaultOutputBound emits max_completion_tokens (not max_tokens) on api.openai.com for gpt-4o', async () => {
+        const calls = captureRequests([{ id: 'gpt-4o', max_model_len: 32_768 }]);
+        const client = createClient({ model: 'gpt-4o', url: 'https://api.openai.com/v1' });
 
         await client.chat([{ role: 'user', content: 'hi' }]);
 

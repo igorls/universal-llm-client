@@ -100,12 +100,78 @@ describe('ResponsesClient', () => {
         await drain(client.chatStream(messages, { thinking: 'max', tools }));
         expect(cap.url).toBe('https://api.openai.com/v1/responses');
         expect(cap.body).toMatchObject({
-            model: 'gpt-6.2-sol', reasoning: { effort: 'max' }, tools: [{ name: 'fixture_tool' }],
+            // `strict: false` keeps the tool's optional parameters optional.
+            model: 'gpt-6.2-sol', reasoning: { effort: 'max' }, tools: [{ name: 'fixture_tool', strict: false }],
         });
         await client.chat(messages, { thinking: false });
         expect(cap.body['reasoning']).toMatchObject({ effort: 'low' });
         await client.chat(messages, { thinking: 'xhigh' });
         expect(cap.body['reasoning']).toMatchObject({ effort: 'xhigh' });
+    });
+
+    test('the public OpenAI client sends every published GPT-6 model through Responses', async () => {
+        const messages: LLMChatMessage[] = [{ role: 'user', content: 'Test' }];
+        const alwaysReasons = [
+            'gpt-6.3-astra', 'gpt-6.2-astra', 'gpt-6.2-sol', 'gpt-6.1-sol', 'gpt-6-astra',
+            'gpt-6.3-astra-healthcare', 'gpt-6.2-astra-healthcare', 'gpt-6.2-sol-healthcare', 'gpt-6.1-sol-healthcare',
+            'gpt-6-astra-healthcare',
+        ];
+        const acceptsOff = ['gpt-6.1-terra', 'gpt-6-sol', 'gpt-6-luna', 'gpt-6.1-terra-healthcare', 'gpt-6-luna-healthcare'];
+        for (const model of [...alwaysReasons, ...acceptsOff]) {
+            const cap = mockSSE(TEXT_STREAM);
+            const client = new OpenAICompatibleClient({
+                model, url: 'https://api.openai.com/v1', apiKey: 'fixture', apiType: AIModelApiType.OpenAI,
+            });
+            // No tools: these models use Responses for every request.
+            await client.chat(messages, { thinking: false });
+            expect(cap.url).toBe('https://api.openai.com/v1/responses');
+            expect(cap.body['model']).toBe(model);
+            if (alwaysReasons.includes(model)) {
+                expect(cap.body['reasoning']).toMatchObject({ effort: 'low' });
+            } else {
+                // Stated, because the API applies the default effort when it is left out.
+                expect(cap.body['reasoning']).toEqual({ effort: 'none' });
+            }
+            // No published model accepts `minimal`.
+            await client.chat(messages, { thinking: 'minimal' });
+            expect(cap.body['reasoning']).toMatchObject({ effort: 'low' });
+            await client.chat(messages, { thinking: 'max' });
+            expect(cap.body['reasoning']).toMatchObject({ effort: 'max' });
+            await client.chat(messages);
+            expect(cap.body['reasoning']).toMatchObject({ effort: 'medium' });
+            expect(await client.getModelInfo()).toMatchObject({ contextLength: 1_050_000, contextLengthSource: 'inferred' });
+        }
+    });
+
+    test('the effort rules follow the model, and reasoning off is stated only on the public API', async () => {
+        const messages: LLMChatMessage[] = [{ role: 'user', content: 'Test' }];
+        // Subscription backend: a model that always reasons still gets Low.
+        for (const model of ['gpt-6.3-astra', 'gpt-6.1-sol', 'gpt-6-astra', 'gpt-6.2-sol-healthcare']) {
+            const cap = mockSSE(TEXT_STREAM);
+            await createClient({ model: `${model}:none` }).chat(messages);
+            expect(cap.body).toMatchObject({ model, reasoning: { effort: 'low' } });
+        }
+        // Subscription backend: `none` sends no reasoning settings at all.
+        // `gpt-6-sol-healthcare` is not a model: a variant is listed by its exact id, never derived.
+        for (const model of ['gpt-6.1-terra', 'gpt-6-sol', 'gpt-6-luna', 'gpt-6-luna-healthcare', 'gpt-6.9-fixture', 'gpt-6-sol-healthcare']) {
+            const cap = mockSSE(TEXT_STREAM);
+            await createClient({ model: `${model}:none` }).chat(messages);
+            expect(cap.body['model']).toBe(model);
+            expect(cap.body['reasoning']).toBeUndefined();
+        }
+        // `minimal` becomes `low` for a published model on any host, and passes through otherwise.
+        for (const [model, effort] of [['gpt-6-luna', 'low'], ['gpt-6.2-sol', 'low'], ['gpt-6.9-fixture', 'minimal']] as const) {
+            const cap = mockSSE(TEXT_STREAM);
+            await createClient({ model: `${model}:minimal` }).chat(messages);
+            expect(cap.body['reasoning']).toMatchObject({ effort });
+        }
+        // Public API: an unlisted model gets no reasoning field it may not know.
+        const cap = mockSSE(TEXT_STREAM);
+        const publicApi = { url: 'https://api.openai.com/v1', apiKey: 'fixture', authResolver: undefined, originator: undefined };
+        await createClient({ ...publicApi, model: 'gpt-6.9-fixture:none' }).chat(messages);
+        expect(cap.body['reasoning']).toBeUndefined();
+        await createClient({ ...publicApi, model: 'gpt-6-luna:none' }).chat(messages);
+        expect(cap.body['reasoning']).toEqual({ effort: 'none' });
     });
 
     test('reports the public GPT-6.2 window without applying it to the subscription backend', async () => {
@@ -448,8 +514,143 @@ describe('ResponsesClient', () => {
                     name: 'read_file',
                     description: 'Read a file',
                     parameters: { type: 'object', properties: { path: { type: 'string' } }, required: ['path'] },
+                    strict: false,
                 },
             ]);
+        });
+    });
+
+    // ========================================================================
+
+    describe('tool strictness', () => {
+        /** Send one tool with the given schema and return it as it went on the wire. */
+        async function sentTool(parameters: Record<string, unknown>): Promise<Record<string, unknown>> {
+            const cap = mockSSE(TEXT_STREAM);
+            const tools = [
+                { type: 'function', function: { name: 'fixture_tool', description: 'Fixture', parameters } },
+            ] as unknown as LLMToolDefinition[];
+            await createClient().chat([{ role: 'user', content: 'hi' }], { tools });
+            const [tool] = cap.body['tools'] as Array<Record<string, unknown>>;
+            if (!tool) throw new Error('no tool was sent');
+            return tool;
+        }
+
+        const closed = (properties: Record<string, unknown>, required: string[]): Record<string, unknown> => ({
+            type: 'object',
+            properties,
+            required,
+            additionalProperties: false,
+        });
+
+        test('a tool with an optional parameter opts out of strict mode', async () => {
+            const parameters = {
+                type: 'object',
+                properties: {
+                    command: { type: 'string' },
+                    cwd: { type: 'string' },
+                    force: { type: 'boolean' },
+                    readyText: { type: 'string' },
+                },
+                required: ['command'],
+                additionalProperties: false,
+            };
+            const tool = await sentTool(parameters);
+
+            expect(tool['strict']).toBe(false);
+            // The schema itself is not rewritten: optional stays optional.
+            expect(tool['parameters']).toEqual(parameters);
+        });
+
+        test('a schema already in strict form leaves strict unstated', async () => {
+            const parameters = closed(
+                {
+                    path: { type: 'string' },
+                    encoding: { type: ['string', 'null'], enum: ['utf8', 'base64', null] },
+                    range: { anyOf: [closed({ from: { type: 'integer' } }, ['from']), { type: 'null' }] },
+                    tags: { type: 'array', items: closed({ label: { type: 'string' } }, ['label']) },
+                },
+                ['path', 'encoding', 'range', 'tags'],
+            );
+            const tool = await sentTool(parameters);
+
+            expect('strict' in tool).toBe(false);
+            expect(tool['parameters']).toEqual(parameters);
+        });
+
+        test('a closed object with no parameters leaves strict unstated', async () => {
+            expect('strict' in (await sentTool({ type: 'object', additionalProperties: false }))).toBe(false);
+            expect('strict' in (await sentTool(closed({}, [])))).toBe(false);
+        });
+
+        test('an open object opts out, with or without declared properties', async () => {
+            const open = { type: 'object', properties: { path: { type: 'string' } }, required: ['path'] };
+            expect((await sentTool(open))['strict']).toBe(false);
+            expect((await sentTool({ type: 'object' }))['strict']).toBe(false);
+            expect((await sentTool({ ...open, additionalProperties: { type: 'string' } }))['strict']).toBe(false);
+        });
+
+        test('an optional parameter below the top level opts out', async () => {
+            const optionalInside = closed({ a: { type: 'string' }, b: { type: 'string' } }, ['a']);
+            const nested: Array<Record<string, unknown>> = [
+                closed({ options: optionalInside }, ['options']),
+                closed({ rows: { type: 'array', items: optionalInside } }, ['rows']),
+                closed({ choice: { anyOf: [optionalInside, { type: 'null' }] } }, ['choice']),
+                // A free-form object is open, so strict mode would close it.
+                closed({ metadata: { type: 'object' } }, ['metadata']),
+                // An object is recognised by its properties, with no `type`.
+                closed({ options: { properties: { a: { type: 'string' } } } }, ['options']),
+            ];
+            for (const parameters of nested) {
+                expect((await sentTool(parameters))['strict']).toBe(false);
+            }
+        });
+
+        test('a schema this client cannot follow all the way opts out', async () => {
+            const strictObject = closed({ a: { type: 'string' } }, ['a']);
+            const unfollowed: Array<Record<string, unknown>> = [
+                closed({ node: { $ref: '#/$defs/node' } }, ['node']),
+                closed({ value: { oneOf: [strictObject, { type: 'null' }] } }, ['value']),
+                closed({ value: { allOf: [strictObject] } }, ['value']),
+                closed({ pair: { type: 'array', prefixItems: [strictObject] } }, ['pair']),
+                { ...strictObject, patternProperties: { '^x-': { type: 'string' } } },
+                // Tuple-form `items` and a malformed `anyOf` are not followed either.
+                closed({ pair: { type: 'array', items: [strictObject] } }, ['pair']),
+                closed({ value: { anyOf: strictObject } }, ['value']),
+            ];
+            for (const parameters of unfollowed) {
+                expect((await sentTool(parameters))['strict']).toBe(false);
+            }
+        });
+
+        test('a missing or malformed schema opts out instead of throwing', async () => {
+            const cap = mockSSE(TEXT_STREAM);
+            const malformed = { type: 'object', properties: ['path'], additionalProperties: false };
+            const tools = [
+                { type: 'function', function: { name: 'no_schema', description: 'Fixture' } },
+                { type: 'function', function: { name: 'bad_schema', description: 'Fixture', parameters: malformed } },
+            ] as unknown as LLMToolDefinition[];
+            await createClient().chat([{ role: 'user', content: 'hi' }], { tools });
+
+            const sent = cap.body['tools'] as Array<Record<string, unknown>>;
+            expect(sent.map((tool) => tool['strict'])).toEqual([false, false]);
+        });
+
+        test('strict is decided per tool and is never stated as true', async () => {
+            const cap = mockSSE(TEXT_STREAM);
+            const define = (name: string, parameters: Record<string, unknown>): LLMToolDefinition =>
+                ({ type: 'function', function: { name, description: 'Fixture', parameters } }) as LLMToolDefinition;
+            const tools = [
+                define('all_required', closed({ path: { type: 'string' } }, ['path'])),
+                define('has_optional', closed({ path: { type: 'string' }, limit: { type: 'integer' } }, ['path'])),
+            ];
+            await createClient().chat([{ role: 'user', content: 'hi' }], { tools });
+
+            const sent = cap.body['tools'] as Array<Record<string, unknown>>;
+            expect(sent.map((tool) => [tool['name'], tool['strict']])).toEqual([
+                ['all_required', undefined],
+                ['has_optional', false],
+            ]);
+            expect(JSON.stringify(cap.body)).not.toContain('"strict":true');
         });
     });
 

@@ -30,7 +30,13 @@ import { httpStream, parseSSE } from '../http.js';
 import { LLMHttpError, LLMProviderError } from '../errors.js';
 import { OPENAI_SERVICE_TIERS } from '../interfaces.js';
 import { ResponsesWebSocketTransport, type ResponsesWebSocketFactory } from './responses-websocket.js';
-import { isChatGPTCodex, isGPT62ReasoningModel, isPublicOpenAI, publishedOpenAIModelInfo } from './openai-model-catalog.js';
+import {
+    isAlwaysReasoningOpenAIModel,
+    isChatGPTCodex,
+    isPublicOpenAI,
+    isPublishedOpenAIModel,
+    publishedOpenAIModelInfo,
+} from './openai-model-catalog.js';
 import { resolveThinking } from '../thinking.js';
 import { getJsonSchemaFromConfig } from '../structured-output.js';
 import type {
@@ -113,6 +119,58 @@ interface ResponsesFunctionTool {
     readonly name: string;
     readonly description: string;
     readonly parameters: Record<string, unknown>;
+    /** Only ever stated as `false`, to opt out of strict mode. See `toTools`. */
+    readonly strict?: false;
+}
+
+/**
+ * Schema keywords that can hold further object schemas and that
+ * `isStrictSchema` does not follow. A schema using one is reported as not
+ * strict, which is the safe answer: the tool is then sent non-strict.
+ */
+const UNFOLLOWED_SCHEMA_KEYWORDS: readonly string[] = [
+    '$ref',
+    'allOf',
+    'oneOf',
+    'not',
+    'if',
+    'then',
+    'else',
+    'prefixItems',
+    'additionalItems',
+    'contains',
+    'patternProperties',
+    'propertyNames',
+    'dependentSchemas',
+    'unevaluatedItems',
+    'unevaluatedProperties',
+];
+
+/**
+ * Whether a tool schema already meets the two requirements of strict function
+ * calling: every object sets `additionalProperties: false`, and every property
+ * is listed in `required`. Such a schema has no optional parameter, so strict
+ * mode has nothing to rewrite in it.
+ */
+function isStrictSchema(node: unknown): boolean {
+    if (typeof node !== 'object' || node === null || Array.isArray(node)) return false;
+    const schema = node as Record<string, unknown>;
+    if (UNFOLLOWED_SCHEMA_KEYWORDS.some((keyword) => keyword in schema)) return false;
+
+    const branches = schema['anyOf'];
+    if (branches !== undefined && !(Array.isArray(branches) && branches.every(isStrictSchema))) return false;
+    if (schema['items'] !== undefined && !isStrictSchema(schema['items'])) return false;
+
+    const type = schema['type'];
+    const properties = schema['properties'];
+    const isObject = type === 'object' || (Array.isArray(type) && type.includes('object')) || properties !== undefined;
+    if (!isObject) return true;
+
+    if (schema['additionalProperties'] !== false) return false;
+    if (properties === undefined) return true;
+    if (typeof properties !== 'object' || properties === null || Array.isArray(properties)) return false;
+    const required = new Set<unknown>(Array.isArray(schema['required']) ? schema['required'] : []);
+    return Object.entries(properties).every(([key, value]) => required.has(key) && isStrictSchema(value));
 }
 
 /** Raw `usage` block from `response.completed`. */
@@ -345,15 +403,36 @@ export class ResponsesClient extends BaseLLMClient {
         return aliases;
     }
 
-    /** Flatten `{type:'function', function:{…}}` into the Responses tool shape. */
+    /**
+     * Flatten `{type:'function', function:{…}}` into the Responses tool shape.
+     *
+     * When a function tool leaves `strict` out, the Responses API tries to
+     * rewrite its schema into strict mode, and strict mode requires every
+     * property to be listed in `required`. A parameter the tool declared
+     * optional then becomes mandatory, so the model fills it with a
+     * placeholder (`""`, `false`, `[]`) on every call. Chat Completions is
+     * non-strict unless asked, which is why the same tools behave differently
+     * there.
+     *
+     * So a schema that is not already in strict form is sent with
+     * `strict: false`, which keeps its optional parameters optional. A schema
+     * already in strict form has nothing to rewrite: `strict` stays out and the
+     * API keeps enforcing the schema, falling back by itself if it cannot.
+     * `strict: true` is never stated, because the API then rejects the whole
+     * request for any schema it cannot accept as strict.
+     */
     private toTools(tools: readonly LLMToolDefinition[] | undefined): ResponsesFunctionTool[] | undefined {
         if (!tools?.length) return undefined;
-        return tools.map((tool) => ({
-            type: 'function' as const,
-            name: this.toWireToolName(tool.function.name),
-            description: tool.function.description,
-            parameters: tool.function.parameters as Record<string, unknown>,
-        }));
+        return tools.map((tool) => {
+            const parameters = tool.function.parameters as Record<string, unknown>;
+            return {
+                type: 'function' as const,
+                name: this.toWireToolName(tool.function.name),
+                description: tool.function.description,
+                parameters,
+                ...(isStrictSchema(parameters) ? {} : { strict: false as const }),
+            };
+        });
     }
 
     private buildBody(messages: LLMChatMessage[], options?: ChatOptions): Record<string, unknown> {
@@ -368,9 +447,10 @@ export class ResponsesClient extends BaseLLMClient {
         let resolvedEffort: ReasoningEffort = effort ?? this.responsesOptions.reasoningEffort ?? 'medium';
         const thinking = resolveThinking(options?.thinking, this.options.thinking);
         if (thinking) resolvedEffort = thinking.enabled ? thinking.level ?? 'medium' : 'none';
-        if (isGPT62ReasoningModel(model) && (resolvedEffort === 'none' || resolvedEffort === 'minimal')) {
-            resolvedEffort = 'low';
-        }
+        // No published OpenAI model accepts `minimal`, and those that always
+        // reason reject `none` as well. `low` is the nearest effort they take.
+        if (resolvedEffort === 'minimal' && isPublishedOpenAIModel(model)) resolvedEffort = 'low';
+        if (resolvedEffort === 'none' && isAlwaysReasoningOpenAIModel(model)) resolvedEffort = 'low';
 
         const text: Record<string, unknown> = { verbosity: this.responsesOptions.textVerbosity ?? 'medium' };
         const body: Record<string, unknown> = {
@@ -421,6 +501,10 @@ export class ResponsesClient extends BaseLLMClient {
                 effort: resolvedEffort === 'ultra' ? 'max' : resolvedEffort,
                 summary: this.responsesOptions.reasoningSummary ?? 'auto',
             };
+        } else if (isPublicOpenAI(this.responsesOptions.url) && isPublishedOpenAIModel(model)) {
+            // Left out, the public API applies the model's default effort
+            // (`medium`), so turning reasoning off has to be stated.
+            body['reasoning'] = { effort: 'none' };
         }
 
         const tools = this.toTools(options?.tools);

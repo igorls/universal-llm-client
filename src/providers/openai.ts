@@ -45,7 +45,6 @@ import { extractGemmaThoughtChannels, stripGemmaChannelMarkers } from '../gemma-
 import { StreamLoopGuard } from '../stream-guard.js';
 import { LLMHttpError } from '../errors.js';
 import {
-    isGPT62ReasoningModel,
     isPublicOpenAI,
     isPublishedOpenAIModel,
     publishedOpenAIModelInfo,
@@ -183,8 +182,9 @@ function withInferredCapabilities(model: string, info: ModelMetadata): ModelMeta
  *
  * Intentionally decoupled from {@link isOpenAIReasoningModel}, which also
  * controls fixed-temperature stripping and `reasoning_effort` normalization —
- * non-reasoning models on `api.openai.com` (`gpt-4o`, `gpt-6-luna`, unknown
- * future chat models) keep caller-supplied `temperature`.
+ * non-reasoning models on `api.openai.com` (`gpt-4o`, unknown future chat
+ * models) keep caller-supplied `temperature`. Published GPT-6 models do not
+ * reach this path on the public API: they use the Responses API.
  */
 export function openAIOutputTokenParam(
     url: string | undefined,
@@ -1083,8 +1083,14 @@ function withoutNativeTools(body: Record<string, unknown>, tools: LLMToolDefinit
 export class OpenAICompatibleClient extends BaseLLMClient {
     private responses?: ResponsesClient;
 
+    /**
+     * The client for the Responses API, when this model's requests belong
+     * there: a published OpenAI reasoning model on the public API. Chat
+     * Completions rejects function tools and a non-default `temperature` for
+     * those models unless reasoning effort is `none`.
+     */
     private responsesClient(): ResponsesClient | undefined {
-        if (!isGPT62ReasoningModel(parseModelVariant(this.options.model).model) || !isPublicOpenAI(this.options.url)) {
+        if (!isPublishedOpenAIModel(parseModelVariant(this.options.model).model) || !isPublicOpenAI(this.options.url)) {
             return undefined;
         }
         this.responses ??= new ResponsesClient({
@@ -1093,6 +1099,18 @@ export class OpenAICompatibleClient extends BaseLLMClient {
         }, this.auditor);
         if (this.responses.model !== this.options.model) this.responses.setModel(this.options.model);
         return this.responses;
+    }
+
+    /**
+     * The Responses API has one output cap, set from `maxTokens`. A cap that
+     * arrived under a Chat Completions or Ollama name is carried over, in the
+     * order the Chat Completions path applies them.
+     */
+    private withResponsesOutputBound(options?: ChatOptions): ChatOptions | undefined {
+        const params: Record<string, unknown> = { ...this.options.defaultParameters, ...options?.parameters };
+        const explicit = params['max_completion_tokens'] ?? params['max_tokens'];
+        const bound = typeof explicit === 'number' ? explicit : normalizeServingParameters(params, options);
+        return bound === undefined || bound === options?.maxTokens ? options : { ...options, maxTokens: bound };
     }
     private warnedVllmToolFallback = false;
 
@@ -1219,7 +1237,7 @@ export class OpenAICompatibleClient extends BaseLLMClient {
         options?: ChatOptions,
     ): Promise<LLMChatResponse> {
         const responses = this.responsesClient();
-        if (responses) return responses.chat(messages, options);
+        if (responses) return responses.chat(messages, this.withResponsesOutputBound(options));
         // Structured output and tools can now be used together.\n        // The provider sends both response_format and tools in the request.\n        // The Router handles skipping validation when the response contains tool calls.
 
         const url = this.buildUrl('/chat/completions');
@@ -1424,7 +1442,7 @@ export class OpenAICompatibleClient extends BaseLLMClient {
         options?: ChatOptions,
     ): AsyncGenerator<DecodedEvent, LLMChatResponse | void, unknown> {
         const responses = this.responsesClient();
-        if (responses) return yield* responses.chatStream(messages, options);
+        if (responses) return yield* responses.chatStream(messages, this.withResponsesOutputBound(options));
         const url = this.buildUrl('/chat/completions');
         const tools = options?.tools;
         const knownToolNames = new Set(tools?.map(tool => tool.function.name) ?? []);
@@ -2319,8 +2337,8 @@ export class OpenAICompatibleClient extends BaseLLMClient {
         // `reasoning_effort` alongside function tools with HTTP 400. Output-cap
         // naming (`max_completion_tokens` vs `max_tokens`) is handled separately
         // by `openAIOutputTokenParam` above so non-reasoning models on
-        // `api.openai.com` (`gpt-4o`, `gpt-6-luna`, unknown future models) still
-        // send `max_completion_tokens` without losing `temperature`.
+        // `api.openai.com` (`gpt-4o`, unknown future models) still send
+        // `max_completion_tokens` without losing `temperature`.
         if (isOpenAIReasoningModel(this.familyModel) && isStrictOpenAICompatHost(this.options.url)) {
             // (a) non-default `temperature` is rejected — omit it (server default = 1).
             delete params['temperature'];

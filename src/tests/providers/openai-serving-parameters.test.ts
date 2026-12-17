@@ -89,8 +89,8 @@ describe('OpenAI serving parameter normalization', () => {
         expect(requests[0]?.['max_tokens']).toBeUndefined();
     });
 
-    test('current and unknown models on api.openai.com translate legacy num_predict to max_completion_tokens', async () => {
-        for (const model of ['gpt-6-luna', 'gpt-7-future']) {
+    test('Chat Completions models on api.openai.com translate legacy num_predict to max_completion_tokens', async () => {
+        for (const model of ['gpt-4o', 'gpt-7-future']) {
             await client({}, { model }).chat(MESSAGE, { parameters: { num_predict: 1024 } });
         }
         expect(requests[0]?.['max_completion_tokens']).toBe(1024);

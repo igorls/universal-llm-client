@@ -125,6 +125,25 @@ describe('OpenAICompatibleClient getModelInfo', () => {
         });
     });
 
+    test('every published GPT-6 model reports its window and capabilities', async () => {
+        const published = [
+            'gpt-6.3-astra', 'gpt-6.2-astra', 'gpt-6.2-sol', 'gpt-6.1-sol', 'gpt-6.1-terra', 'gpt-6-astra', 'gpt-6-sol', 'gpt-6-luna',
+            // The healthcare variants take their base model's card.
+            'gpt-6.3-astra-healthcare', 'gpt-6.2-astra-healthcare', 'gpt-6.2-sol-healthcare', 'gpt-6.1-sol-healthcare',
+            'gpt-6.1-terra-healthcare', 'gpt-6-astra-healthcare', 'gpt-6-luna-healthcare',
+        ];
+        for (const model of published) {
+            mockModels([{ id: model, object: 'model' }]);
+            const client = createClient({ model, url: 'https://api.openai.com/v1' });
+            expect(await client.getModelInfo()).toMatchObject({
+                contextLength: 1_050_000,
+                contextLengthSource: 'inferred',
+                capabilities: ['completion', 'vision', 'tools'],
+                capabilitiesSource: 'inferred',
+            });
+        }
+    });
+
     test('uses public capabilities for Responses variants while respecting explicit config and other endpoints', async () => {
         const options = { model: 'gpt-6.2-sol:medium', url: 'https://api.openai.com/v1', apiType: AIModelApiType.OpenAI };
         expect(await new ResponsesClient(options).getModelInfo()).toMatchObject({
