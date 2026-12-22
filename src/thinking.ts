@@ -85,6 +85,29 @@ export function qwen4ReasoningEffort(level: string | undefined): 'low' | 'high' 
 }
 
 /**
+ * Muse Glimmer official `reasoning_effort` values: `xhigh` (default) / `high` /
+ * `medium` / `low`. The chat template raises on anything else, so `minimal`
+ * becomes `low` and `max` becomes `xhigh`. Without a level the result is
+ * `undefined`: send no effort and keep the model's own default.
+ */
+export function museReasoningEffort(level: string | undefined): 'low' | 'medium' | 'high' | 'xhigh' | undefined {
+    switch (level) {
+        case 'minimal':
+        case 'low':
+            return 'low';
+        case 'medium':
+            return 'medium';
+        case 'high':
+            return 'high';
+        case 'xhigh':
+        case 'max':
+            return 'xhigh';
+        default:
+            return undefined;
+    }
+}
+
+/**
  * Hosted, OpenAI-*compatible* gateways that validate the request body strictly
  * and reject unknown fields with HTTP 400 — just like official OpenAI. The
  * `chat_template_kwargs` knob (below) is a self-hosted vLLM/SGLang extension and

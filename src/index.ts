@@ -22,6 +22,8 @@ export {
     isQwen4ModelId,
     isServedModelAlias,
     applyQwenRequestDefaults,
+    isMuseGlimmerModelId,
+    applyMuseRequestDefaults,
 } from './providers/openai.js';
 
 // Responses API transport (ChatGPT backend / api.openai.com /responses).

@@ -13,6 +13,8 @@ export {
     isQwen4ModelId,
     isServedModelAlias,
     applyQwenRequestDefaults,
+    isMuseGlimmerModelId,
+    applyMuseRequestDefaults,
 } from './openai.js';
 export { GoogleClient } from './google.js';
 export { AnthropicClient } from './anthropic.js';

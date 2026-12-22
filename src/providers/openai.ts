@@ -14,6 +14,7 @@ import {
     isStrictOpenAICompatHost,
     qwenReasoningEffort,
     qwen4ReasoningEffort,
+    museReasoningEffort,
     isOllamaEndpoint,
 } from '../thinking.js';
 import { httpRequest, httpStream, parseSSE, buildHeaders } from '../http.js';
@@ -294,6 +295,11 @@ export function isQwen4ModelId(model: string): boolean {
     return /qwen[-_]?4(?!\d)/i.test(model);
 }
 
+/** True for Muse Glimmer ids and their variants (`muse-glimmer`, `muse-glimmer:unbound`). */
+export function isMuseGlimmerModelId(model: string): boolean {
+    return /muse[-_]glimmer/i.test(model);
+}
+
 /**
  * True for the reserved request name `default`, which NInfer accepts for
  * whichever model the server loaded. The name says nothing about the model
@@ -456,6 +462,38 @@ export function applyQwenRequestDefaults(input: {
             body['reasoning_effort'] = 'none';
         }
     }
+}
+
+/**
+ * Reasoning effort for Muse Glimmer on self-hosted OpenAI-compatible servers.
+ *
+ * Its chat template reasons at `xhigh` when no effort is named, so without this
+ * a `thinking: 'low'` turn ran at the slowest setting. Only an explicit level is
+ * sent; `thinking: true` keeps the model's default. As with Qwen, the effort goes
+ * out at the top level (NInfer) and in `chat_template_kwargs` (servers that pass
+ * those straight to the template); the nested copy is dropped for servers known
+ * to refuse it. Never overrides an effort or `enable_thinking: false` set by the
+ * caller. Skips strict hosted gateways.
+ */
+export function applyMuseRequestDefaults(input: {
+    readonly model: string;
+    readonly url?: string;
+    readonly body: Record<string, unknown>;
+    readonly thinking?: { readonly enabled: boolean; readonly level?: string };
+}): void {
+    const { body, thinking, url } = input;
+    if (!thinking?.enabled || !isMuseGlimmerModelId(input.model) || !supportsChatTemplateKwargs(url)) return;
+
+    const kwargs = body['chat_template_kwargs'] as Record<string, unknown> | undefined;
+    if (body['reasoning_effort'] !== undefined || kwargs?.['reasoning_effort'] !== undefined) return;
+    if (kwargs?.['enable_thinking'] === false) return;
+
+    const level = museReasoningEffort(thinking.level);
+    if (!level) return;
+    // `xhigh` is not among the efforts Ollama documents.
+    const effort = level === 'xhigh' && isOllamaEndpoint(url) ? 'high' : level;
+    body['reasoning_effort'] = effort;
+    body['chat_template_kwargs'] = { ...kwargs, reasoning_effort: effort };
 }
 
 function normalizeMessagesForOpenAICompat(messages: LLMChatMessage[]): LLMChatMessage[] {
@@ -2187,8 +2225,9 @@ export class OpenAICompatibleClient extends BaseLLMClient {
     }
 
     /**
-     * Family-aware sampling + dual-mode thinking defaults (Gemma / Qwen3).
-     * See {@link applyGemmaDualModeRequestDefaults} and {@link applyQwenRequestDefaults}.
+     * Family-aware sampling + dual-mode thinking defaults (Gemma / Qwen3 / Muse Glimmer).
+     * See {@link applyGemmaDualModeRequestDefaults}, {@link applyQwenRequestDefaults}
+     * and {@link applyMuseRequestDefaults}.
      */
     private applyFamilySamplingDefaults(
         body: Record<string, unknown>,
@@ -2202,6 +2241,7 @@ export class OpenAICompatibleClient extends BaseLLMClient {
         };
         applyGemmaDualModeRequestDefaults(family);
         applyQwenRequestDefaults(family);
+        applyMuseRequestDefaults(family);
     }
 
     /**

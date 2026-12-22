@@ -33,7 +33,7 @@ The option is sent only when you set it, so endpoints that reject unknown fields
 
 | Protocol | Request control |
 |---|---|
-| OpenAI Chat Completions | `reasoning_effort` with the level, for model ids the client recognises as reasoning models. Otherwise `chat_template_kwargs.enable_thinking` (on or off), which is not sent to hosted gateways known to reject unknown fields. A few hosted gateways have their own rules in the client |
+| OpenAI Chat Completions | `reasoning_effort` with the level, for model ids the client recognises as reasoning models. Otherwise `chat_template_kwargs.enable_thinking` (on or off), which is not sent to hosted gateways known to reject unknown fields. Qwen 3.5 and later and Muse Glimmer ids also get `reasoning_effort`, mapped to the efforts their chat templates accept. A few hosted gateways have their own rules in the client |
 | Gemini | `thinkingConfig`, using `thinkingLevel` or `thinkingBudget` depending on the model id, with `includeThoughts` on |
 | Anthropic Messages | Adaptive thinking where the model's card lists it, with the level sent as `output_config.effort`. Otherwise extended thinking, with `budget_tokens` derived from the level. In both, `max_tokens` is raised if needed and `temperature` is omitted, as the API requires |
 | Ollama | `think` on `/api/chat`: `false`, `true`, or `low`, `medium`, `high`, `max`. `minimal` becomes `low` and `xhigh` becomes `max`. Native chat does not send `reasoning_effort`. Requests to an Ollama URL through the OpenAI-compatible path still send `reasoning_effort`, as `none` when thinking is off |
