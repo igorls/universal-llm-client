@@ -209,8 +209,46 @@ export function geminiThinkingBudget(level: ThinkingLevel | undefined): number {
         case 'low': return 2048;
         case 'medium': return 8192;
         case 'high':
-        case 'xhigh': return 24576;
+        case 'xhigh':
+        case 'max': return 24576;
         default: return -1; // enabled without an explicit level → dynamic
+    }
+}
+
+/**
+ * Whether a model takes `thinkingLevel`. Gemini 3 and later do, including the
+ * ids without a number (`gemini-helium`); Gemini 1.x and 2.x reject it and take
+ * `thinkingBudget`.
+ */
+export function usesGeminiThinkingLevel(model: string): boolean {
+    return /gemini-/i.test(model) && !/gemini-[12](?:[.-]|$)/i.test(model);
+}
+
+/** Models that accept `MINIMAL`; the others answer it with HTTP 400. */
+const GEMINI_MINIMAL_MODELS =
+    /gemini-(?:helium|3\.6-flash|3\.5-flash|3\.1-flash-lite|3-flash|nano-banana|robotics-er-2)/i;
+/** Models that accept `XHIGH`. */
+const GEMINI_XHIGH_MODELS = /gemini-(?:helium|4-neon|4-hydrogen)/i;
+/** Models that accept only `LOW` and `HIGH`. */
+const GEMINI_LOW_HIGH_MODELS = /gemini-3-pro/i;
+
+/**
+ * Gemini 3+ `thinkingLevel` for the resolved intent, kept to the levels the
+ * model lists. These models cannot turn thinking off, so "off" is the lowest
+ * level they accept. A bare `true` returns `undefined`: the model's default.
+ */
+export function geminiThinkingLevel(
+    model: string,
+    thinking: ResolvedThinking,
+): 'MINIMAL' | 'LOW' | 'MEDIUM' | 'HIGH' | 'XHIGH' | undefined {
+    switch (thinking.enabled ? thinking.level : 'minimal') {
+        case 'minimal': return GEMINI_MINIMAL_MODELS.test(model) ? 'MINIMAL' : 'LOW';
+        case 'low': return 'LOW';
+        case 'medium': return GEMINI_LOW_HIGH_MODELS.test(model) ? 'HIGH' : 'MEDIUM';
+        case 'high': return 'HIGH';
+        case 'xhigh':
+        case 'max': return GEMINI_XHIGH_MODELS.test(model) ? 'XHIGH' : 'HIGH';
+        default: return undefined;
     }
 }
 

@@ -16,5 +16,5 @@ export {
     isMuseGlimmerModelId,
     applyMuseRequestDefaults,
 } from './openai.js';
-export { GoogleClient } from './google.js';
+export { GoogleClient, type GoogleClientOptions } from './google.js';
 export { AnthropicClient } from './anthropic.js';

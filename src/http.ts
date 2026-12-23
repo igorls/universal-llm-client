@@ -487,29 +487,35 @@ export async function* parseSSE(
     for await (const chunk of stream) {
         buffer += chunk;
 
-        // Split by double newlines (SSE event delimiter)
-        const events = buffer.split('\n\n');
+        // A blank line ends an event. Lines may end in CRLF: Google's do.
+        const events = buffer.split(/\r?\n\r?\n/);
         buffer = events.pop() ?? '';
 
         for (const event of events) {
-            const lines = event.split('\n');
-            let eventType: string | undefined;
-            const dataLines: string[] = [];
-
-            for (const line of lines) {
-                if (line.startsWith('event:')) {
-                    eventType = line.slice(6).trim();
-                } else if (line.startsWith('data:')) {
-                    dataLines.push(line.slice(5).trim());
-                }
-            }
-
-            const data = dataLines.join('\n');
-            if (data && data !== '[DONE]') {
-                yield { event: eventType, data };
-            }
+            const parsed = parseSSEEvent(event);
+            if (parsed) yield parsed;
         }
     }
+
+    // A server may close the stream without a blank line after the last event.
+    const last = parseSSEEvent(buffer);
+    if (last) yield last;
+}
+
+function parseSSEEvent(event: string): { event?: string; data: string } | undefined {
+    let eventType: string | undefined;
+    const dataLines: string[] = [];
+
+    for (const line of event.split(/\r?\n/)) {
+        if (line.startsWith('event:')) {
+            eventType = line.slice(6).trim();
+        } else if (line.startsWith('data:')) {
+            dataLines.push(line.slice(5).trim());
+        }
+    }
+
+    const data = dataLines.join('\n');
+    return data && data !== '[DONE]' ? { event: eventType, data } : undefined;
 }
 
 // ============================================================================

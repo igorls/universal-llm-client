@@ -268,6 +268,32 @@ describe('parseSSE', () => {
     });
 });
 
+describe('parseSSE line endings', () => {
+    const collect = async (...chunks: string[]) => {
+        async function* source(): AsyncGenerator<string> {
+            yield* chunks;
+        }
+        const results: { event?: string; data: string }[] = [];
+        for await (const event of parseSSE(source())) results.push(event);
+        return results;
+    };
+
+    it('reads CRLF events, also when a chunk ends inside the blank line', async () => {
+        expect(await collect('event: a\r\ndata: 1\r\n\r', '\ndata: 2\r\n\r\n')).toEqual([
+            { event: 'a', data: '1' },
+            { event: undefined, data: '2' },
+        ]);
+    });
+
+    it('reads a last event that has no blank line after it', async () => {
+        expect(await collect('data: 1\n\ndata: 2')).toEqual([
+            { event: undefined, data: '1' },
+            { event: undefined, data: '2' },
+        ]);
+        expect(await collect('data: 1\n\ndata: [DONE]')).toHaveLength(1);
+    });
+});
+
 describe('buildHeaders', () => {
     it('returns Content-Type header', () => {
         const headers = buildHeaders({

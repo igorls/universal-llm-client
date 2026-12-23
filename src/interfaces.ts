@@ -122,9 +122,11 @@ export interface ProviderConfig {
      * differences.
      */
     defaultParameters?: Record<string, unknown>;
-    /** Vertex AI region (e.g., "us-central1") */
+    /** Vertex AI region (e.g., "us-central1", or "global") */
     region?: string;
-    /** Google API version (default: "v1beta") */
+    /** Google Cloud project that serves and is billed for Vertex AI requests */
+    projectId?: string;
+    /** Google API version (default: "v1beta"; "v1" on Vertex AI) */
     apiVersion?: 'v1' | 'v1beta';
     /**
      * The decision API `decide()` speaks on an `openai` provider: `systemone`
@@ -310,7 +312,9 @@ export interface LLMClientOptions {
     debug?: boolean;
     /** Vertex AI region */
     region?: string;
-    /** Google API version */
+    /** Google Cloud project for Vertex AI */
+    projectId?: string;
+    /** Google API version (default: "v1beta"; "v1" on Vertex AI, where "v1beta" selects "v1beta1") */
     apiVersion?: 'v1' | 'v1beta';
     /** The decision API `decide()` speaks (see `ProviderConfig.decisionApi`). */
     decisionApi?: DecisionApi;
@@ -911,11 +915,14 @@ export interface GoogleGenerationConfig {
 export interface GoogleFunctionDeclaration {
     name: string;
     description: string;
-    parameters: {
+    /** Gemini's own schema subset. Mutually exclusive with `parametersJsonSchema`. */
+    parameters?: {
         type: 'object';
         properties: Record<string, unknown>;
         required?: string[];
     };
+    /** Standard JSON Schema, for keywords `parameters` rejects. */
+    parametersJsonSchema?: Record<string, unknown>;
 }
 
 export interface GoogleToolConfig {
@@ -933,8 +940,8 @@ export interface GoogleRequest {
         functionDeclarations: GoogleFunctionDeclaration[];
     }>;
     toolConfig?: GoogleToolConfig;
-    /** Inference tier: FLEX (50% off, best-effort) or PRIORITY (premium, highest reliability) */
-    service_tier?: 'FLEX' | 'PRIORITY' | 'STANDARD';
+    /** Inference tier: flex (50% off, best-effort) or priority (premium, highest reliability). Gemini API only. */
+    service_tier?: 'flex' | 'priority' | 'standard';
 }
 
 export interface GoogleCandidate {

@@ -431,6 +431,7 @@ export class AIModel {
             // decide whether to send a thinking toggle at all.
             thinking: this.config.thinking,
             region: providerConfig.region,
+            projectId: providerConfig.projectId,
             apiVersion: providerConfig.apiVersion,
             extraHeaders: providerConfig.headers,
             queryParams: providerConfig.queryParams,

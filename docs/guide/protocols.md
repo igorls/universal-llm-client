@@ -181,12 +181,18 @@ const model = new AIModel({
 const vertex = new AIModel({
   model: 'model-id',
   providers: [
-    { type: 'vertex', apiKey: process.env.VERTEX_API_KEY, region: 'us-central1' },
+    { type: 'vertex', apiKey: process.env.VERTEX_ACCESS_TOKEN, projectId: 'my-project', region: 'us-central1' },
   ],
 });
 ```
 
-`apiVersion` selects `'v1'` or `'v1beta'` (default `'v1beta'`). `region` applies to `vertex` only (default `us-central1`).
+`apiVersion` selects `'v1'` or `'v1beta'`. The default is `'v1beta'` for the Gemini API and `'v1'` for Vertex AI, where `'v1beta'` means `v1beta1`. `projectId` and `region` apply to `vertex` only; `region` defaults to `us-central1` and can be `global`. The `vertex` key is an OAuth access token.
+
+A `url` replaces the API base, for a proxy: `https://host/v1beta`, or `https://host/v1/projects/p/locations/r/publishers/google` for Vertex AI. The model id is added to it.
+
+### Tools
+
+A tool schema is sent as `parameters` when it stays within Gemini's schema subset, and as `parametersJsonSchema` otherwise. `toolChoice` maps to the function-calling mode: `auto` to `AUTO`, `required` to `ANY`, `none` to `NONE`.
 
 ### Structured output
 
@@ -201,7 +207,7 @@ Your validator still runs on the response, so a Zod schema can keep `.min()`, `.
 
 ### Thinking
 
-`thinking` maps to `thinkingConfig`, with `includeThoughts` on so the reasoning text comes back. The client chooses `thinkingLevel` or `thinkingBudget` with a rule on the model id (see `buildGenerationConfig` in `src/providers/google.ts`). A `thinkingConfig` you pass in `parameters` is left untouched. See [Reasoning](/guide/reasoning).
+`thinking` maps to `thinkingConfig`, with `includeThoughts` on so the reasoning text comes back. Gemini 3 and later get a `thinkingLevel`, kept to the levels the model lists; Gemini 2.x gets a `thinkingBudget`. Models from Gemini 3 on cannot turn thinking off, so `thinking: false` selects their lowest level. A `thinkingConfig` you pass in `parameters` is left untouched. See [Reasoning](/guide/reasoning).
 
 ### Service tier
 

@@ -210,7 +210,8 @@ interface ProviderConfig {
   contextLength?: number;                // overrides AIModelConfig.contextLength
   defaultParameters?: Record<string, unknown>; // merged over the model-level block
   region?: string;                       // vertex only
-  apiVersion?: 'v1' | 'v1beta';          // google, vertex; default 'v1beta'
+  projectId?: string;                    // vertex only
+  apiVersion?: 'v1' | 'v1beta';          // google (default 'v1beta'), vertex (default 'v1')
   headers?: Record<string, string>;      // openai, llamacpp, ollama
   queryParams?: Record<string, string>;  // openai, llamacpp
   authHeader?: string;                   // openai, llamacpp, ollama
