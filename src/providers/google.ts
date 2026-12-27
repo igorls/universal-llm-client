@@ -125,6 +125,22 @@ export interface GoogleClientOptions extends LLMClientOptions {
     serviceTier?: 'flex' | 'priority' | 'standard';
 }
 
+/** Gemini reports candidates and thinking separately. Normalize them to the
+ * same inclusive output count used by the other transports. Cached prompt
+ * tokens are already part of promptTokenCount. */
+function googleUsage(meta: GoogleResponse['usageMetadata']): TokenUsageInfo | undefined {
+    if (!meta) return undefined;
+    const inputTokens = (meta.promptTokenCount ?? 0) + (meta.toolUsePromptTokenCount ?? 0);
+    const outputTokens = (meta.candidatesTokenCount ?? 0) + (meta.thoughtsTokenCount ?? 0);
+    return {
+        inputTokens,
+        outputTokens,
+        totalTokens: meta.totalTokenCount ?? inputTokens + outputTokens,
+        cachedTokens: meta.cachedContentTokenCount,
+        reasoningTokens: meta.thoughtsTokenCount,
+    };
+}
+
 export class GoogleClient extends BaseLLMClient {
     private isVertex: boolean;
     private apiVersion: string;
@@ -305,7 +321,7 @@ export class GoogleClient extends BaseLLMClient {
         });
 
         const decoder = new StandardChatDecoder(() => {});
-        let usage: TokenUsageInfo | undefined;
+        let metadata: GoogleResponse['usageMetadata'];
         const allToolCalls: LLMToolCall[] = [];
 
         const stream = httpStream(url, {
@@ -328,13 +344,9 @@ export class GoogleClient extends BaseLLMClient {
             }
 
             if (data.usageMetadata) {
-                usage = {
-                    inputTokens: data.usageMetadata.promptTokenCount ?? 0,
-                    outputTokens: data.usageMetadata.candidatesTokenCount ?? 0,
-                    totalTokens: data.usageMetadata.totalTokenCount ?? 0,
-                    cachedTokens: data.usageMetadata.cachedContentTokenCount,
-                    reasoningTokens: data.usageMetadata.thoughtsTokenCount,
-                };
+                // SSE counts are cumulative snapshots. Keep fields omitted by
+                // later frames, but never carry forward a stale request total.
+                metadata = { ...metadata, ...data.usageMetadata, totalTokenCount: data.usageMetadata.totalTokenCount };
             }
 
             for (const part of data.candidates?.[0]?.content?.parts ?? []) {
@@ -359,6 +371,7 @@ export class GoogleClient extends BaseLLMClient {
         }
 
         decoder.flush();
+        const usage = googleUsage(metadata);
 
         this.auditor.record({
             timestamp: Date.now(),
@@ -986,19 +999,12 @@ export class GoogleClient extends BaseLLMClient {
     // ========================================================================
 
     private parseGoogleResponse(data: GoogleResponse): LLMChatResponse {
-        const candidate = data.candidates?.[0];
-        if (!candidate?.content?.parts) {
-            return {
-                message: { role: 'assistant', content: '' },
-                provider: this.isVertex ? 'vertex' : 'google',
-            };
-        }
-
+        const parts = data.candidates?.[0]?.content?.parts ?? [];
         let textContent = '';
         let reasoningText = '';
         const toolCalls: LLMToolCall[] = [];
 
-        for (const part of candidate.content.parts) {
+        for (const part of parts) {
             if (part.text) {
                 // Thought summaries (includeThoughts) carry the reasoning trace;
                 // keep them out of `content` and surface them as `reasoning`.
@@ -1013,16 +1019,6 @@ export class GoogleClient extends BaseLLMClient {
             }
         }
 
-        const usage: TokenUsageInfo | undefined = data.usageMetadata
-            ? {
-                inputTokens: data.usageMetadata.promptTokenCount,
-                outputTokens: data.usageMetadata.candidatesTokenCount,
-                totalTokens: data.usageMetadata.totalTokenCount,
-                cachedTokens: data.usageMetadata.cachedContentTokenCount,
-                reasoningTokens: data.usageMetadata.thoughtsTokenCount,
-            }
-            : undefined;
-
         return {
             message: {
                 role: 'assistant',
@@ -1030,7 +1026,7 @@ export class GoogleClient extends BaseLLMClient {
                 tool_calls: toolCalls.length > 0 ? toolCalls : undefined,
             },
             reasoning: reasoningText || undefined,
-            usage,
+            usage: googleUsage(data.usageMetadata),
             provider: this.isVertex ? 'vertex' : 'google',
         };
     }

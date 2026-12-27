@@ -258,6 +258,71 @@ describe('tools', () => {
     });
 });
 
+describe('Gemini usage accounting', () => {
+    for (const [name, create] of [
+        ['AI Studio', () => gemini()],
+        ['Vertex AI', () => vertex({ projectId: 'acme', region: 'global' })],
+    ] as const) {
+        test(`${name} includes thinking in output and tool prompts in input exactly once`, async () => {
+            reply = json({
+                ...OK,
+                usageMetadata: {
+                    promptTokenCount: 100, cachedContentTokenCount: 60, toolUsePromptTokenCount: 7,
+                    candidatesTokenCount: 8, thoughtsTokenCount: 85, totalTokenCount: 200,
+                },
+            });
+            const response = await create().chat(HI);
+            expect(response.message.content).toBe('ok');
+            expect(response.usage).toEqual({
+                inputTokens: 107, outputTokens: 93, totalTokens: 200, reasoningTokens: 85, cachedTokens: 60,
+            });
+        });
+
+        test(`${name} uses the latest cumulative streaming counts, including a usage-only frame`, async () => {
+            const frame = (data: unknown) => `data: ${JSON.stringify(data)}\n\n`;
+            reply = stream(
+                frame({ ...OK, usageMetadata: { promptTokenCount: 40, cachedContentTokenCount: 10,
+                    candidatesTokenCount: 1, thoughtsTokenCount: 19, totalTokenCount: 60 } }),
+                frame({ usageMetadata: { candidatesTokenCount: 4, thoughtsTokenCount: 26, totalTokenCount: 70 } }),
+            );
+            const { result } = await drain(create());
+            expect(result).toMatchObject({
+                message: { content: 'ok' },
+                usage: { inputTokens: 40, outputTokens: 30, totalTokens: 70, reasoningTokens: 26, cachedTokens: 10 },
+            });
+        });
+
+        test(`${name} counts a thinking-only response when the candidate count and total are omitted`, async () => {
+            reply = json({
+                candidates: [{ finishReason: 'MAX_TOKENS', index: 0 }],
+                usageMetadata: { promptTokenCount: 20, thoughtsTokenCount: 12 },
+            });
+            expect((await create().chat(HI)).usage).toMatchObject({
+                inputTokens: 20, outputTokens: 12, totalTokens: 32, reasoningTokens: 12,
+            });
+        });
+    }
+
+    test('a partial final update replaces the totals without losing earlier input counts', async () => {
+        reply = stream(
+            'data: {"usageMetadata":{"promptTokenCount":18,"thoughtsTokenCount":2,"totalTokenCount":20}}\n\n',
+            'data: {"usageMetadata":{"thoughtsTokenCount":9}}\n\n',
+        );
+        expect((await drain(gemini())).result).toMatchObject({
+            usage: { inputTokens: 18, outputTokens: 9, totalTokens: 27, reasoningTokens: 9 },
+        });
+    });
+
+    test('no thinking breakdown leaves output unchanged and no usage stays absent', async () => {
+        reply = json({ ...OK, usageMetadata: { promptTokenCount: 12, candidatesTokenCount: 3, totalTokenCount: 15 } });
+        const usage = (await gemini().chat(HI)).usage;
+        expect(usage).toMatchObject({ inputTokens: 12, outputTokens: 3, totalTokens: 15 });
+        expect(usage?.reasoningTokens).toBeUndefined();
+        reply = json(OK);
+        expect((await gemini().chat(HI)).usage).toBeUndefined();
+    });
+});
+
 describe('streaming', () => {
     test('events split across chunks and a last event without a line end all arrive', async () => {
         const event = (parts: unknown[], extra = {}) => `data: ${JSON.stringify({ candidates: [{ content: { parts } }], ...extra })}`;

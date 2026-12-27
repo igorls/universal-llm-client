@@ -686,24 +686,13 @@ export interface ChatOptions {
 
 export interface TokenUsageInfo {
     inputTokens: number;
-    /**
-     * Visible output tokens (the streamed `text` content). For providers
-     * that bill thinking separately (Google Gemini), this excludes the
-     * reasoning trace — see `reasoningTokens`.
-     */
+    /** Generated tokens, including any separately reported reasoning tokens. */
     outputTokens: number;
     totalTokens: number;
     cachedTokens?: number;
     /** Input tokens written to a provider cache (already included in inputTokens). */
     cacheWriteTokens?: number;
-    /**
-     * Server-side reasoning/thinking tokens that were generated but not
-     * yielded as visible text. Currently populated by the Google provider
-     * from `usageMetadata.thoughtsTokenCount` for thinking-enabled models.
-     * Other providers may roll thinking into `outputTokens` (Ollama) or
-     * stream it as `thinking` events (the universal client surfaces these
-     * via `DecodedEvent { type: 'thinking' }`); consult the provider.
-     */
+    /** Reasoning subset of outputTokens when reported. Never add it a second time. */
     reasoningTokens?: number;
     /**
      * Total request duration in milliseconds. Server-measured where the
@@ -957,6 +946,8 @@ export interface GoogleResponse {
     candidates: GoogleCandidate[];
     usageMetadata?: {
         promptTokenCount: number;
+        /** Separate prompt tokens for server-side tool use. */
+        toolUsePromptTokenCount?: number;
         candidatesTokenCount: number;
         totalTokenCount: number;
         cachedContentTokenCount?: number;

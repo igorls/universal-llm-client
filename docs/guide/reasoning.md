@@ -87,7 +87,7 @@ See [Streaming](/guide/streaming) for the full event list.
 
 ## Usage
 
-`usage.reasoningTokens` reports reasoning tokens when the protocol counts them separately (the Gemini client fills it). Other protocols may include them in `outputTokens`. See [Observability](/guide/observability).
+`usage.outputTokens` includes reasoning. When the provider reports its share, `usage.reasoningTokens` shows that subset. For example, 8 candidate tokens and 85 thinking tokens on Gemini give 93 output tokens. Use 93 for output cost. See [Observability](/guide/observability).
 
 ## Tips
 
