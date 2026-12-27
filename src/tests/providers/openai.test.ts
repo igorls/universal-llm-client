@@ -143,6 +143,39 @@ describe('OpenAICompatibleClient request credentials', () => {
         expect(headers).toEqual(['Bearer fresh-1', 'Bearer fresh-2']);
     });
 
+    test('static credentials start the decision request before an immediate caller cancellation', async () => {
+        const controller = new AbortController();
+        const send = mock(async (_url: unknown, init?: RequestInit) => {
+            const signal = init?.signal;
+            if (signal?.aborted) throw new Error('late dispatch');
+            return new Promise<Response>((_, reject) => {
+                signal?.addEventListener('abort', () => reject(new Error('cancelled on wire')), { once: true });
+            });
+        });
+        const client = createClient({ url: 'https://gateway.example.test', apiKey: 'static' });
+        const pending = client.decide('example', { ok: { type: 'noul', instructions: 'Is it ready?' } }, {
+            fetch: send as unknown as typeof fetch, signal: controller.signal,
+        });
+        controller.abort();
+        await expect(pending).rejects.toThrow('cancelled on wire');
+        expect(send).toHaveBeenCalledTimes(1);
+    });
+
+    test('cancellation during a credential refresh prevents dispatch', async () => {
+        const controller = new AbortController();
+        const send = mock(async () => Response.json({}));
+        const client = createClient({
+            url: 'https://gateway.example.test',
+            authResolver: async () => ({ accessToken: 'refreshed' }),
+        });
+        const pending = client.decide('example', { ok: { type: 'noul', instructions: 'Is it ready?' } }, {
+            fetch: send as unknown as typeof fetch, signal: controller.signal,
+        });
+        controller.abort(new Error('cancelled during refresh'));
+        await expect(pending).rejects.toThrow('cancelled during refresh');
+        expect(send).not.toHaveBeenCalled();
+    });
+
     test('an empty refresh cannot reuse a previous credential or issue a request', async () => {
         const send = mock(async () => Response.json({ data: [] }));
         globalThis.fetch = send as unknown as typeof fetch;

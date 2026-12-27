@@ -2123,7 +2123,10 @@ export class OpenAICompatibleClient extends BaseLLMClient {
         options?: DecideOptions,
     ): Promise<DecisionResult<Questions>> {
         assertDecisionQuestions(questions);
-        const requestHeaders = await this.requestHeaders();
+        // A static-key decision must attach the caller's signal in this tick.
+        // A refresh can suspend, so check for cancellation again before dispatch.
+        const requestHeaders = this.authResolver ? await this.requestHeaders() : buildHeaders(this.options);
+        options?.signal?.throwIfAborted();
         // Gemini is reached through the Google client; an OpenAI-compatible client never speaks it.
         const detected = decisionApiFor(this.options.url);
         const api = this.options.decisionApi ?? (detected === 'gemini' ? 'systemone' : detected);
