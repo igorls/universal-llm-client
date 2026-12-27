@@ -53,6 +53,12 @@ const model = new AIModel({
 
 The client appends `/v1` to `url` unless the URL already ends with it. Set `apiBasePath` to change or disable that (below).
 
+### Model capabilities
+
+When constructing an `OpenAICompatibleClient` directly, pass `capabilitiesByModel` to describe the specific models your gateway serves. Use a map with lowercase model IDs and capability lists, for example `new Map([['acme/chat-v2', ['completion', 'tools']]])`. Keep vendor prefixes, snapshots and tags in the key.
+
+`getModelInfo()` prefers declared capabilities, then a string array on the matching `/models` card, then a public OpenAI card, then this map. An explicit empty list stays empty. Catalog capabilities are marked `inferred`. If none of these sources answers, the existing model-name fallback applies. The map does not select a transport, enable a service tier or change a context limit.
+
 ### Refreshing credentials
 
 The `OpenAICompatibleClient` constructor accepts `authResolver`, an async function returning `{ accessToken }`. A call resolves the token once and uses it for any model probes, retries and the request itself. Calls that overlap keep their own credentials. On Chat Completions the refreshed token takes precedence over a static key or a matching extra header, using the configured `authHeader` and `authPrefix`. An empty token fails the call. The Responses transport uses its existing resolver.

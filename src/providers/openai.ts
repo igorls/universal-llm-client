@@ -152,7 +152,7 @@ export function inferOpenAICompatCapabilities(model: string): string[] {
  * baseline (`completion`) is left.
  */
 function withInferredCapabilities(model: string, info: ModelMetadata): ModelMetadata {
-    if (info.capabilities?.length) return info;
+    if (info.capabilities !== undefined) return info;
     const capabilities = inferOpenAICompatCapabilities(model);
     const matched = capabilities.some(c => c !== 'completion');
     return { ...info, capabilities, capabilitiesSource: matched ? 'inferred' : 'assumed' };
@@ -1124,9 +1124,17 @@ function withoutNativeTools(body: Record<string, unknown>, tools: LLMToolDefinit
 export interface OpenAICompatibleClientOptions extends LLMClientOptions {
     /** Refresh once per operation. Model probes and retries share that operation's credentials. */
     readonly authResolver?: () => Promise<ResponsesAuth>;
+    /** Exact lower-case model IDs, consulted only when config and the server have no capability list. */
+    readonly capabilitiesByModel?: ReadonlyMap<string, readonly string[]>;
+}
+
+interface EndpointModelCard {
+    readonly contextLength?: number;
+    readonly capabilities?: readonly string[];
 }
 
 export class OpenAICompatibleClient extends BaseLLMClient {
+    private readonly capabilitiesByModel: OpenAICompatibleClientOptions['capabilitiesByModel'];
     private readonly authResolver: OpenAICompatibleClientOptions['authResolver'];
     private responses?: ResponsesClient;
 
@@ -1249,7 +1257,7 @@ export class OpenAICompatibleClient extends BaseLLMClient {
         return basePath + path + (qs ? `?${qs}` : '');
     }
 
-    constructor({ authResolver, ...options }: OpenAICompatibleClientOptions, auditor?: Auditor) {
+    constructor({ authResolver, capabilitiesByModel, ...options }: OpenAICompatibleClientOptions, auditor?: Auditor) {
         let base = (options.url || 'https://api.openai.com').replace(/\/+$/, '');
 
         // Respect apiBasePath (from ProviderConfig.apiBasePath). Default "/v1" for broad compatibility.
@@ -1269,6 +1277,7 @@ export class OpenAICompatibleClient extends BaseLLMClient {
 
         super({ ...options, url: base }, auditor);
         this.authResolver = authResolver;
+        this.capabilitiesByModel = capabilitiesByModel;
     }
 
     /** Capture credentials before asynchronous model discovery. Concurrent calls
@@ -2200,40 +2209,25 @@ export class OpenAICompatibleClient extends BaseLLMClient {
     /** Cached endpoint-reported model metadata, keyed by model id. */
     private modelInfoCache = new Map<string, ModelMetadata>();
 
-    /**
-     * Context length the endpoint itself advertised — never the conservative
-     * 8192 fallback. Undefined for cloud endpoints that expose no window
-     * metadata. Negative results are cached so cloud endpoints pay the /models
-     * probe exactly once per client.
-     */
-    private knownWindowCache = new Map<string, number | null>();
+    // Share the /models probe with output bounding. Only an advertised window
+    // can bound a request. Never use a catalog or the budgeting default here.
+    private readonly endpointCards = new Map<string, EndpointModelCard>();
 
-    private async resolveKnownContextLength(model: string, headers: Record<string, string>): Promise<number | undefined> {
-        const cached = this.knownWindowCache.get(model);
-        if (cached !== undefined) return cached ?? undefined;
-        // Only a REAL advertised window counts here. getModelInfo()'s conservative
-        // 8192 default is for budgeting callers — feeding it into output-bounding
-        // would make every server-managed cloud API look like an 8K-window backend
-        // and silently cap max_tokens, breaking applyDefaultOutputBound's "cloud
-        // APIs keep today's behavior" contract.
-        const probed = await this.probeContextLength(model, headers);
-        this.knownWindowCache.set(model, probed ?? null);
-        return probed ?? undefined;
+    private async resolveEndpointCard(model: string, headers: Record<string, string>): Promise<EndpointModelCard> {
+        const cached = this.endpointCards.get(model);
+        if (cached) return cached;
+        const card = await this.probeModelCard(model, headers);
+        this.endpointCards.set(model, card);
+        return card;
     }
 
-    /**
-     * Probe the endpoint's REAL context window for a model from the live
-     * `/models` card (vLLM `max_model_len` / llama.cpp `meta.n_ctx_train`).
-     * Returns `undefined` when the endpoint advertises no window — callers
-     * decide whether to apply a default (budgeting) or leave the request
-     * unbounded (output-bounding).
-     */
-    private async probeContextLength(model: string, headers: Record<string, string>): Promise<number | undefined> {
+    private async probeModelCard(model: string, headers: Record<string, string>): Promise<EndpointModelCard> {
         try {
             const response = await httpRequest<{
                 data?: Array<{
                     id: string;
                     max_model_len?: number;
+                    capabilities?: unknown;
                     /** xAI and some OpenAI-compat hosts advertise this field. */
                     context_length?: number;
                     /** Server identity: 'vllm', 'ninfer', 'library' (ollama), … */
@@ -2246,17 +2240,23 @@ export class OpenAICompatibleClient extends BaseLLMClient {
             });
             if (response.ok) {
                 const cards = response.data.data ?? [];
-                const card = cards.find(m => m.id === model) ?? cards[0];
+                // A different model's modalities and context limit do not apply here.
+                const card = cards.find(m => m.id === model) ?? (isServedModelAlias(model) ? cards[0] : undefined);
                 // Free side-effect of a probe we already make: the card says
                 // which server this is, which decides request shape below.
                 if (card?.owned_by) noteEndpointServer(this.options.url ?? '', card.owned_by);
                 const ctx = card?.max_model_len ?? card?.context_length ?? card?.meta?.n_ctx_train;
-                if (typeof ctx === 'number' && ctx > 0) return ctx;
+                const capabilities = card?.capabilities;
+                return {
+                    ...(typeof ctx === 'number' && Number.isSafeInteger(ctx) && ctx > 0 ? { contextLength: ctx } : {}),
+                    ...(Array.isArray(capabilities) && capabilities.every(c => typeof c === 'string' && c.length > 0)
+                        ? { capabilities: [...capabilities] } : {}),
+                };
             }
         } catch {
-            // Endpoint variant without metadata — unknown window.
+            // Compatible endpoints can omit /models entirely.
         }
-        return undefined;
+        return {};
     }
 
     /**
@@ -2298,7 +2298,7 @@ export class OpenAICompatibleClient extends BaseLLMClient {
         headers: Record<string, string>,
     ): Promise<void> {
         if (body['max_tokens'] != null || body['max_completion_tokens'] != null) return;
-        const window = await this.resolveKnownContextLength(this.familyModel, headers);
+        const { contextLength: window } = await this.resolveEndpointCard(this.familyModel, headers);
         if (!window) return;
         const promptChars = JSON.stringify(messages).length + (tools?.length ? JSON.stringify(tools).length : 0);
         const promptEstimate = Math.ceil(promptChars / 4);
@@ -2315,8 +2315,8 @@ export class OpenAICompatibleClient extends BaseLLMClient {
     }
 
     /**
-     * Each value resolves declared, then endpoint, then name inference, then
-     * the conservative default; the `*Source` fields say which one answered.
+     * Prefer declared values, the endpoint's exact card, then catalog information.
+     * Fall back to name inference and conservative defaults only when needed.
      */
     override async getModelInfo(modelName?: string): Promise<ModelMetadata> {
         const headers = await this.requestHeaders();
@@ -2335,24 +2335,17 @@ export class OpenAICompatibleClient extends BaseLLMClient {
 
         let info = this.modelInfoCache.get(model);
         if (!info) {
-            // Ask the endpoint for its real window (vLLM reports `max_model_len`
-            // per model card, llama.cpp exposes `meta.n_ctx_train`) before
-            // falling back to the conservative default — otherwise every local
-            // vLLM/llama.cpp server is treated as an 8K-context model and callers
-            // budget/truncate against the wrong window. The fallback keeps this
-            // method total so budgeting callers always get a number;
-            // output-bounding uses resolveKnownContextLength() alone, which never
-            // applies it. Sharing that cache means one probe serves both.
-            //
-            // /models rarely includes modalities. Prefer the published public
-            // model card before falling back to compatible model name inference.
-            const probed = await this.resolveKnownContextLength(model, headers);
+            const card = await this.resolveEndpointCard(model, headers);
             const published = publishedOpenAIModelInfo(parseModelVariant(model).model, this.options.url);
+            const capabilities = card.capabilities ?? published?.capabilities ?? this.capabilitiesByModel?.get(model.toLowerCase());
             info = withInferredCapabilities(model, {
                 model,
-                contextLength: probed ?? published?.contextLength ?? ASSUMED_CONTEXT_LENGTH,
-                contextLengthSource: probed !== undefined ? 'endpoint' : published !== undefined ? 'inferred' : 'assumed',
-                ...(published ? { capabilities: [...published.capabilities], capabilitiesSource: 'inferred' } : {}),
+                contextLength: card.contextLength ?? published?.contextLength ?? ASSUMED_CONTEXT_LENGTH,
+                contextLengthSource: card.contextLength !== undefined ? 'endpoint' : published ? 'inferred' : 'assumed',
+                ...(capabilities !== undefined ? {
+                    capabilities: [...capabilities],
+                    capabilitiesSource: card.capabilities !== undefined ? 'endpoint' : 'inferred',
+                } : {}),
             });
             this.modelInfoCache.set(model, info);
         }

@@ -13,13 +13,13 @@
 import { describe, test, expect, mock, beforeEach, afterEach } from 'bun:test';
 import {
     OpenAICompatibleClient,
+    type OpenAICompatibleClientOptions,
     inferOpenAICompatCapabilities,
 } from '../../providers/openai.js';
 import { ResponsesClient } from '../../providers/openai-responses.js';
-import type { LLMClientOptions } from '../../interfaces.js';
 import { AIModelApiType } from '../../interfaces.js';
 
-function createClient(overrides?: Partial<LLMClientOptions>): OpenAICompatibleClient {
+function createClient(overrides?: Partial<OpenAICompatibleClientOptions>): OpenAICompatibleClient {
     return new OpenAICompatibleClient({
         model: 'gemma-4-26b-a4b-nvfp4',
         url: 'http://localhost:8010/v1',
@@ -78,6 +78,67 @@ describe('OpenAICompatibleClient getModelInfo', () => {
         }) as unknown as typeof globalThis.fetch;
         return { calls: () => calls };
     }
+
+    test('uses only exact catalog IDs at compatible endpoints without a capability list', async () => {
+        mockModels([]);
+        const client = createClient({
+            model: 'fixture-chat',
+            capabilitiesByModel: new Map([['fixture-chat', ['completion', 'vision', 'tools']]]),
+        });
+        expect(await client.getModelInfo()).toMatchObject({
+            capabilities: ['completion', 'vision', 'tools'], capabilitiesSource: 'inferred',
+            contextLength: 8192, contextLengthSource: 'assumed',
+        });
+        for (const other of ['fixture-chat-embedding', 'other/fixture-chat', 'fixture-chat:custom', 'fixture-chat-20261210']) {
+            expect(await client.getModelInfo(other)).toMatchObject({
+                capabilities: ['completion'], capabilitiesSource: 'assumed',
+            });
+        }
+    });
+
+    test('the served card wins over the catalog even with no window or no capabilities', async () => {
+        const seen = mockModels([
+            { id: 'unrelated', capabilities: ['vision'], max_model_len: 65536 },
+            { id: 'fixture-chat', capabilities: ['completion'] },
+            { id: 'fixture-off', capabilities: [], max_model_len: 4096 },
+        ]);
+        const client = createClient({
+            model: 'fixture-chat',
+            capabilitiesByModel: new Map([
+                ['fixture-chat', ['completion', 'tools']],
+                ['fixture-off', ['completion', 'vision']],
+            ]),
+        });
+        expect(await client.getModelInfo()).toMatchObject({
+            capabilities: ['completion'], capabilitiesSource: 'endpoint', contextLengthSource: 'assumed',
+        });
+        expect(await client.getModelInfo('fixture-off')).toMatchObject({
+            capabilities: [], capabilitiesSource: 'endpoint', contextLength: 4096, contextLengthSource: 'endpoint',
+        });
+        expect(await client.getModelInfo('missing')).toMatchObject({
+            capabilities: ['completion'], capabilitiesSource: 'assumed', contextLengthSource: 'assumed',
+        });
+        await client.getModelInfo();
+        expect(seen.calls()).toBe(3);
+    });
+
+    test('rejects malformed card capabilities and preserves explicit choices, including none', async () => {
+        mockModels([{ id: 'fixture', capabilities: ['vision', false], max_model_len: 16384 }]);
+        const opts = { model: 'fixture', capabilitiesByModel: new Map([['fixture', ['completion', 'tools']]]) };
+        expect(await createClient(opts).getModelInfo()).toMatchObject({
+            capabilities: ['completion', 'tools'], capabilitiesSource: 'inferred', contextLength: 16384,
+        });
+        expect(await createClient({ ...opts, capabilities: [] }).getModelInfo()).toMatchObject({
+            capabilities: [], capabilitiesSource: 'declared', contextLength: 16384,
+        });
+    });
+
+    test('catalog capabilities may restrict a name guess and never leak onto another model', async () => {
+        mockModels([]);
+        const client = createClient({ model: 'qwen4-compact', capabilitiesByModel: new Map([['qwen4-compact', []]]) });
+        expect(await client.getModelInfo()).toMatchObject({ capabilities: [], capabilitiesSource: 'inferred' });
+        expect((await client.getModelInfo('qwen4-32b')).capabilities).toContain('vision');
+    });
 
     test('reads vLLM max_model_len for the served model', async () => {
         mockModels([{ id: 'gemma-4-26b-a4b-nvfp4', object: 'model', max_model_len: 32768 }]);
