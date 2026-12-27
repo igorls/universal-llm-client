@@ -53,6 +53,10 @@ const model = new AIModel({
 
 The client appends `/v1` to `url` unless the URL already ends with it. Set `apiBasePath` to change or disable that (below).
 
+### Refreshing credentials
+
+The `OpenAICompatibleClient` constructor accepts `authResolver`, an async function returning `{ accessToken }`. A call resolves the token once and uses it for any model probes, retries and the request itself. Calls that overlap keep their own credentials. On Chat Completions the refreshed token takes precedence over a static key or a matching extra header, using the configured `authHeader` and `authPrefix`. An empty token fails the call. The Responses transport uses its existing resolver.
+
 ### Transport options
 
 Some endpoints expect the key in a different header, a query parameter on every request, or a path that does not use `/v1`. These options cover those cases without custom code:

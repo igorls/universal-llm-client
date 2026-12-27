@@ -44,13 +44,13 @@ import { shortenForOverflowRetry, type EmbeddingBatchRequest, type EmbeddingBatc
 import { gemmaArgsToJson, isGemmaDiffusionModel, parseGemmaDiffusionOutput } from '../gemma-diffusion.js';
 import { extractGemmaThoughtChannels, stripGemmaChannelMarkers } from '../gemma-channel.js';
 import { StreamLoopGuard } from '../stream-guard.js';
-import { LLMHttpError } from '../errors.js';
+import { LLMHttpError, LLMProviderError } from '../errors.js';
 import {
     isPublicOpenAI,
     isPublishedOpenAIModel,
     publishedOpenAIModelInfo,
 } from './openai-model-catalog.js';
-import { ResponsesClient, parseModelVariant } from './openai-responses.js';
+import { ResponsesClient, parseModelVariant, type ResponsesAuth } from './openai-responses.js';
 import {
     assertDecisionQuestions,
     DecisionContextLimitError,
@@ -1121,7 +1121,13 @@ function withoutNativeTools(body: Record<string, unknown>, tools: LLMToolDefinit
     return fallbackBody;
 }
 
+export interface OpenAICompatibleClientOptions extends LLMClientOptions {
+    /** Refresh once per operation. Model probes and retries share that operation's credentials. */
+    readonly authResolver?: () => Promise<ResponsesAuth>;
+}
+
 export class OpenAICompatibleClient extends BaseLLMClient {
+    private readonly authResolver: OpenAICompatibleClientOptions['authResolver'];
     private responses?: ResponsesClient;
 
     /**
@@ -1137,6 +1143,7 @@ export class OpenAICompatibleClient extends BaseLLMClient {
         this.responses ??= new ResponsesClient({
             ...this.options,
             transport: this.options.responsesTransport,
+            authResolver: this.authResolver,
         }, this.auditor);
         if (this.responses.model !== this.options.model) this.responses.setModel(this.options.model);
         return this.responses;
@@ -1186,10 +1193,10 @@ export class OpenAICompatibleClient extends BaseLLMClient {
      * served model). One lookup in flight per client; a failed lookup is not
      * repeated for {@link SERVED_MODEL_RETRY_MS}.
      */
-    private async resolveServedModel(): Promise<void> {
+    private async resolveServedModel(headers: Record<string, string>): Promise<void> {
         if (!isServedModelAlias(this.options.model) || this.servedModelId) return;
         if (Date.now() - this.servedModelLookupFailedAt < SERVED_MODEL_RETRY_MS) return;
-        this.servedModelLookup ??= this.getModels()
+        this.servedModelLookup ??= this.requestModels(headers)
             .then(
                 ids => {
                     const id = ids.find(candidate => !isServedModelAlias(candidate));
@@ -1242,7 +1249,7 @@ export class OpenAICompatibleClient extends BaseLLMClient {
         return basePath + path + (qs ? `?${qs}` : '');
     }
 
-    constructor(options: LLMClientOptions, auditor?: Auditor) {
+    constructor({ authResolver, ...options }: OpenAICompatibleClientOptions, auditor?: Auditor) {
         let base = (options.url || 'https://api.openai.com').replace(/\/+$/, '');
 
         // Respect apiBasePath (from ProviderConfig.apiBasePath). Default "/v1" for broad compatibility.
@@ -1261,6 +1268,22 @@ export class OpenAICompatibleClient extends BaseLLMClient {
         }
 
         super({ ...options, url: base }, auditor);
+        this.authResolver = authResolver;
+    }
+
+    /** Capture credentials before asynchronous model discovery. Concurrent calls
+     * must never write tokens to the client or read a later call's credentials. */
+    private async requestHeaders(): Promise<Record<string, string>> {
+        if (!this.authResolver) return buildHeaders(this.options);
+        const { accessToken } = await this.authResolver();
+        if (!accessToken?.trim()) {
+            throw new LLMProviderError('openai', 'No access token available — sign in first');
+        }
+        const authName = (this.options.authHeader || 'Authorization').toLowerCase();
+        const extraHeaders = Object.fromEntries(
+            Object.entries(this.options.extraHeaders ?? {}).filter(([name]) => name.toLowerCase() !== authName),
+        );
+        return buildHeaders({ ...this.options, apiKey: accessToken, extraHeaders });
     }
 
     private warnVllmToolFallback(): void {
@@ -1281,9 +1304,10 @@ export class OpenAICompatibleClient extends BaseLLMClient {
         if (responses) return responses.chat(messages, this.withResponsesOutputBound(options));
         // Structured output and tools can now be used together.\n        // The provider sends both response_format and tools in the request.\n        // The Router handles skipping validation when the response contains tool calls.
 
+        const headers = await this.requestHeaders();
         const url = this.buildUrl('/chat/completions');
         const tools = options?.tools;
-        await this.resolveServedModel();
+        await this.resolveServedModel(headers);
 
         const body: Record<string, unknown> = {
             model: requestModel(this.options.model, options?.model, this.options.url),
@@ -1328,7 +1352,7 @@ export class OpenAICompatibleClient extends BaseLLMClient {
         }
 
         this.applyFamilySamplingDefaults(body, this.resolveCallThinking(options));
-        await this.applyDefaultOutputBound(body, messages, tools);
+        await this.applyDefaultOutputBound(body, messages, tools, headers);
 
         const start = Date.now();
         this.auditor.record({
@@ -1341,7 +1365,7 @@ export class OpenAICompatibleClient extends BaseLLMClient {
         const response = await requestWithVllmToolFallback<OpenAIResponse>(
             url,
             {
-                headers: buildHeaders(this.options),
+                headers,
                 body,
                 // Local single-request inference (vLLM/llama.cpp on busy GPUs)
                 // routinely exceeds 30s; align with the BentoKit module client.
@@ -1484,10 +1508,11 @@ export class OpenAICompatibleClient extends BaseLLMClient {
     ): AsyncGenerator<DecodedEvent, LLMChatResponse | void, unknown> {
         const responses = this.responsesClient();
         if (responses) return yield* responses.chatStream(messages, this.withResponsesOutputBound(options));
+        const headers = await this.requestHeaders();
         const url = this.buildUrl('/chat/completions');
         const tools = options?.tools;
         const knownToolNames = new Set(tools?.map(tool => tool.function.name) ?? []);
-        await this.resolveServedModel();
+        await this.resolveServedModel(headers);
 
         const body: Record<string, unknown> = {
             model: requestModel(this.options.model, options?.model, this.options.url),
@@ -1519,7 +1544,7 @@ export class OpenAICompatibleClient extends BaseLLMClient {
         }
 
         this.applyFamilySamplingDefaults(body, this.resolveCallThinking(options));
-        await this.applyDefaultOutputBound(body, messages, tools);
+        await this.applyDefaultOutputBound(body, messages, tools, headers);
 
         const start = Date.now();
         this.auditor.record({
@@ -1606,7 +1631,7 @@ export class OpenAICompatibleClient extends BaseLLMClient {
         while (true) {
             const stream = httpStream(url, {
                 method: 'POST',
-                headers: buildHeaders(this.options),
+                headers,
                 body: activeBody,
                 // Per-chunk IDLE timeout (resets on every chunk — see httpStream).
                 // Thinking models legitimately pause between visible chunks;
@@ -2003,12 +2028,13 @@ export class OpenAICompatibleClient extends BaseLLMClient {
     protected override async requestEmbeddings(
         request: EmbeddingBatchRequest,
     ): Promise<EmbeddingBatchResponse<number[] | Float32Array>> {
+        const headers = await this.requestHeaders();
         let texts = request.texts;
         let encoding = request.encodingFormat ?? 'float';
         let cuts = 0;
         for (;;) {
             try {
-                return await this.postEmbeddings(request, texts, encoding);
+                return await this.postEmbeddings(request, texts, encoding, headers);
             } catch (error) {
                 if (!(error instanceof LLMHttpError)) throw error;
                 const param = refusedEmbeddingParam(error);
@@ -2033,6 +2059,7 @@ export class OpenAICompatibleClient extends BaseLLMClient {
         request: EmbeddingBatchRequest,
         texts: string[],
         encoding: 'float' | 'base64',
+        headers: Record<string, string>,
     ): Promise<EmbeddingBatchResponse<number[] | Float32Array>> {
         const response = await httpRequest<{
             model?: string;
@@ -2040,7 +2067,7 @@ export class OpenAICompatibleClient extends BaseLLMClient {
             usage?: { prompt_tokens?: number };
         }>(this.buildUrl('/embeddings'), {
             method: 'POST',
-            headers: buildHeaders(this.options),
+            headers,
             body: {
                 model: this.options.model,
                 input: texts.length === 1 ? texts[0] : texts,
@@ -2096,6 +2123,7 @@ export class OpenAICompatibleClient extends BaseLLMClient {
         options?: DecideOptions,
     ): Promise<DecisionResult<Questions>> {
         assertDecisionQuestions(questions);
+        const requestHeaders = await this.requestHeaders();
         // Gemini is reached through the Google client; an OpenAI-compatible client never speaks it.
         const detected = decisionApiFor(this.options.url);
         const api = this.options.decisionApi ?? (detected === 'gemini' ? 'systemone' : detected);
@@ -2110,7 +2138,7 @@ export class OpenAICompatibleClient extends BaseLLMClient {
             ) =>
                 httpRequest<unknown>(this.buildUrl(path), {
                     method: 'POST',
-                    headers: { ...buildHeaders(this.options), ...headers },
+                    headers: { ...requestHeaders, ...headers },
                     body,
                     ...(tapBody !== undefined ? { tapBody } : {}),
                     timeout: options?.timeout ?? this.options.timeout ?? 30000,
@@ -2148,11 +2176,15 @@ export class OpenAICompatibleClient extends BaseLLMClient {
 
     /** The endpoint's model ids. A failed listing throws instead of reading as an empty list. */
     async getModels(): Promise<string[]> {
+        return this.requestModels(await this.requestHeaders());
+    }
+
+    private async requestModels(headers: Record<string, string>): Promise<string[]> {
         const url = this.buildUrl('/models');
         const response = await httpRequest<{
             data: OpenAIModelInfo[];
         }>(url, {
-            headers: buildHeaders(this.options),
+            headers,
             timeout: 5000,
         });
         return response.data.data.map(m => m.id);
@@ -2173,7 +2205,7 @@ export class OpenAICompatibleClient extends BaseLLMClient {
      */
     private knownWindowCache = new Map<string, number | null>();
 
-    private async resolveKnownContextLength(model: string): Promise<number | undefined> {
+    private async resolveKnownContextLength(model: string, headers: Record<string, string>): Promise<number | undefined> {
         const cached = this.knownWindowCache.get(model);
         if (cached !== undefined) return cached ?? undefined;
         // Only a REAL advertised window counts here. getModelInfo()'s conservative
@@ -2181,7 +2213,7 @@ export class OpenAICompatibleClient extends BaseLLMClient {
         // would make every server-managed cloud API look like an 8K-window backend
         // and silently cap max_tokens, breaking applyDefaultOutputBound's "cloud
         // APIs keep today's behavior" contract.
-        const probed = await this.probeContextLength(model);
+        const probed = await this.probeContextLength(model, headers);
         this.knownWindowCache.set(model, probed ?? null);
         return probed ?? undefined;
     }
@@ -2193,7 +2225,7 @@ export class OpenAICompatibleClient extends BaseLLMClient {
      * decide whether to apply a default (budgeting) or leave the request
      * unbounded (output-bounding).
      */
-    private async probeContextLength(model: string): Promise<number | undefined> {
+    private async probeContextLength(model: string, headers: Record<string, string>): Promise<number | undefined> {
         try {
             const response = await httpRequest<{
                 data?: Array<{
@@ -2206,7 +2238,7 @@ export class OpenAICompatibleClient extends BaseLLMClient {
                     meta?: { n_ctx_train?: number };
                 }>;
             }>(this.buildUrl('/models'), {
-                headers: buildHeaders(this.options),
+                headers,
                 timeout: 5000,
             });
             if (response.ok) {
@@ -2260,9 +2292,10 @@ export class OpenAICompatibleClient extends BaseLLMClient {
         body: Record<string, unknown>,
         messages: LLMChatMessage[],
         tools: LLMToolDefinition[] | undefined,
+        headers: Record<string, string>,
     ): Promise<void> {
         if (body['max_tokens'] != null || body['max_completion_tokens'] != null) return;
-        const window = await this.resolveKnownContextLength(this.familyModel);
+        const window = await this.resolveKnownContextLength(this.familyModel, headers);
         if (!window) return;
         const promptChars = JSON.stringify(messages).length + (tools?.length ? JSON.stringify(tools).length : 0);
         const promptEstimate = Math.ceil(promptChars / 4);
@@ -2283,11 +2316,12 @@ export class OpenAICompatibleClient extends BaseLLMClient {
      * the conservative default; the `*Source` fields say which one answered.
      */
     override async getModelInfo(modelName?: string): Promise<ModelMetadata> {
+        const headers = await this.requestHeaders();
         let model = modelName ?? this.options.model;
         // `default` carries no family: describe the served model behind it, and
         // cache by that id so a model swap on the server is described afresh.
         if (isServedModelAlias(model) && isServedModelAlias(this.options.model)) {
-            await this.resolveServedModel();
+            await this.resolveServedModel(headers);
             model = this.familyModel;
         }
 
@@ -2309,7 +2343,7 @@ export class OpenAICompatibleClient extends BaseLLMClient {
             //
             // /models rarely includes modalities. Prefer the published public
             // model card before falling back to compatible model name inference.
-            const probed = await this.resolveKnownContextLength(model);
+            const probed = await this.resolveKnownContextLength(model, headers);
             const published = publishedOpenAIModelInfo(parseModelVariant(model).model, this.options.url);
             info = withInferredCapabilities(model, {
                 model,

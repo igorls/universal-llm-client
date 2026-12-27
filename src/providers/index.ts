@@ -5,6 +5,7 @@
 export { OllamaClient } from './ollama.js';
 export {
     OpenAICompatibleClient,
+    type OpenAICompatibleClientOptions,
     inferOpenAICompatCapabilities,
     isGemmaModelId,
     applyGemmaDualModeRequestDefaults,

@@ -12,12 +12,13 @@ import { describe, test, expect, mock, beforeEach, afterEach } from 'bun:test';
 import { z } from 'zod';
 import {
     OpenAICompatibleClient,
+    type OpenAICompatibleClientOptions,
     openAIOutputTokenParam,
     sanitizeToolCallName,
     recoverLooseToolArguments,
     toOpenAIWireContent,
 } from '../../providers/openai.js';
-import type { LLMClientOptions, ChatOptions, LLMChatMessage, LLMToolDefinition } from '../../interfaces.js';
+import type { ChatOptions, LLMChatMessage, LLMToolDefinition } from '../../interfaces.js';
 import { AIModelApiType, audioContent, textContent } from '../../interfaces.js';
 import type { DecodedEvent } from '../../stream-decoder.js';
 
@@ -25,7 +26,7 @@ import type { DecodedEvent } from '../../stream-decoder.js';
 // Helpers
 // ============================================================================
 
-function createClient(overrides?: Partial<LLMClientOptions>): OpenAICompatibleClient {
+function createClient(overrides?: Partial<OpenAICompatibleClientOptions>): OpenAICompatibleClient {
     return new OpenAICompatibleClient({
         model: 'test-model',
         url: 'https://api.openai.com/v1',
@@ -57,6 +58,102 @@ const OPENAI_RESPONSE = {
 // ============================================================================
 // Tests
 // ============================================================================
+
+describe('OpenAICompatibleClient request credentials', () => {
+    const originalFetch = globalThis.fetch;
+    afterEach(() => { globalThis.fetch = originalFetch; });
+
+    test('an overlapping chat, stream and model list retain their own credentials through model probes', async () => {
+        const requests: string[] = [];
+        globalThis.fetch = mock(async (input: string | URL | Request, init?: RequestInit) => {
+            const headers = new Headers(init?.headers);
+            const key = headers.get('api-key');
+            expect(headers.get('x-project')).toBe('example');
+            if (String(input).endsWith('/models')) {
+                requests.push(`models ${key}`);
+                return Response.json({ data: [{ id: 'test-model', context_length: 16384 }] });
+            }
+            const body = JSON.parse(String(init?.body));
+            requests.push(`${body.messages.at(-1).content} ${key}`);
+            if (body.stream) {
+                return new Response('data: {"choices":[{"delta":{"content":"ok"}}]}\n\ndata: [DONE]\n\n', {
+                    headers: { 'Content-Type': 'text/event-stream' },
+                });
+            }
+            return Response.json(OPENAI_RESPONSE);
+        }) as unknown as typeof fetch;
+        let calls = 0;
+        const client = createClient({
+            url: 'https://gateway.example.test',
+            authHeader: 'api-key',
+            extraHeaders: { 'x-project': 'example' },
+            authResolver: async () => ({ accessToken: `token-${++calls}` }),
+        });
+        const stream = client.chatStream([{ role: 'user', content: 'second' }]);
+        await Promise.all([
+            client.chat([{ role: 'user', content: 'first' }]),
+            (async () => { for await (const _event of stream) { /* drain */ } })(),
+            client.getModels(),
+        ]);
+        expect(calls).toBe(3);
+        expect(requests.sort()).toEqual([
+            'first token-1', 'models token-1', 'models token-2', 'models token-3', 'second token-2',
+        ]);
+    });
+
+    test('metadata, embeddings and decisions refresh without using an old header', async () => {
+        const tokens: string[] = [];
+        globalThis.fetch = mock(async (input: string | URL | Request, init?: RequestInit) => {
+            tokens.push(new Headers(init?.headers).get('Authorization') ?? '');
+            const url = String(input);
+            if (url.endsWith('/models')) return Response.json({ data: [{ id: 'fixture', context_length: 8192 }] });
+            if (url.endsWith('/embeddings')) return Response.json({ data: [{ index: 0, embedding: [0.1] }] });
+            return Response.json({ model: 'fixture', answers: { confirmed: { type: 'noul', noul: 0.9 } } });
+        }) as unknown as typeof fetch;
+        let calls = 0;
+        const client = createClient({
+            url: 'https://gateway.example.test', model: 'fixture',
+            extraHeaders: { authorization: 'Bearer stale' },
+            authResolver: async () => ({ accessToken: `token-${++calls}` }),
+        });
+        await client.getModelInfo();
+        await client.embed('example');
+        await client.decide('example', { confirmed: { type: 'noul', instructions: 'Was the order confirmed?' } });
+        expect(tokens).toEqual(['Bearer token-1', 'Bearer token-2', 'Bearer token-3']);
+    });
+
+    test('the Responses route resolves new credentials for each call', async () => {
+        const headers: Array<string | null> = [];
+        globalThis.fetch = mock(async (_input: unknown, init?: RequestInit) => {
+            headers.push(new Headers(init?.headers).get('Authorization'));
+            const event = { type: 'response.completed', response: { id: 'test', output: [] } };
+            return new Response(`event: response.completed\ndata: ${JSON.stringify(event)}\n\n`, {
+                headers: { 'Content-Type': 'text/event-stream' },
+            });
+        }) as unknown as typeof fetch;
+        let calls = 0;
+        const client = createClient({
+            model: 'gpt-6-luna',
+            responsesTransport: 'http',
+            apiKey: 'initial',
+            authResolver: async () => ({ accessToken: `fresh-${++calls}` }),
+        });
+        await client.chat([{ role: 'user', content: 'first' }]);
+        await client.chat([{ role: 'user', content: 'second' }]);
+        expect(headers).toEqual(['Bearer fresh-1', 'Bearer fresh-2']);
+    });
+
+    test('an empty refresh cannot reuse a previous credential or issue a request', async () => {
+        const send = mock(async () => Response.json({ data: [] }));
+        globalThis.fetch = send as unknown as typeof fetch;
+        const client = createClient({
+            apiKey: 'stale',
+            authResolver: async () => ({ accessToken: '' }),
+        });
+        await expect(client.getModels()).rejects.toThrow('No access token');
+        expect(send).not.toHaveBeenCalled();
+    });
+});
 
 describe('OpenAICompatibleClient Structured Output', () => {
     let originalFetch: typeof globalThis.fetch;
