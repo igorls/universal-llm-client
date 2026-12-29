@@ -15,9 +15,11 @@ import { LLMHttpError, LLMTimeoutError } from './errors.js';
 
 export interface HttpRequestOptions {
     method?: 'GET' | 'POST';
-    /** Refuse redirects when a request must stay on the configured endpoint. */
+    /** Also refuse redirects without credentials. Credentialed requests always stay on the configured endpoint. */
     redirect?: 'error';
     headers?: Record<string, string>;
+    /** Name of a nonstandard credential in hand-built or copied headers. */
+    authHeader?: string;
     body?: unknown;
     /** Optional body recorded by the HTTP tap when `body` is binary/FormData. */
     tapBody?: unknown;
@@ -73,25 +75,66 @@ export function getLlmHttpTap(): LlmHttpTap | null {
     return llmHttpTap;
 }
 
-const REDACT_HEADER = /^(authorization|api-key|x-api-key|cookie|set-cookie|x-goog-api-key)$/i;
-const REDACT_QUERY = /^(api[_-]?key|key|token|access_token|authorization)$/i;
+const CREDENTIAL_HEADER = /^(authorization|proxy-authorization|api[_-]?key|x-api-key|xi-api-key|cookie|set-cookie|x-goog-api-key|x-auth-token|x-access-token)$/i;
+const CREDENTIAL_QUERY = /^(api[_-]?key|key|token|access_token|authorization)$/i;
+
+// Associate credential metadata with the header map without adding a wire header.
+// Copies made by a caller must pass authHeader explicitly.
+const customAuthHeaders = new WeakMap<Record<string, string>, string>();
+
+function isCredential(name: string, authHeader?: string): boolean {
+    return CREDENTIAL_HEADER.test(name) || name.toLowerCase() === authHeader?.toLowerCase();
+}
+
+/** One policy for JSON, multipart and streaming requests, including provider probes. */
+export function requestRedirectPolicy(url: string, options: HttpRequestOptions): 'error' | undefined {
+    if (options.redirect === 'error' || url.startsWith(OPENROUTER_BASE_URL + '/')) return 'error';
+    if (options.headers) {
+        const authHeader = options.authHeader ?? customAuthHeaders.get(options.headers);
+        if (Object.keys(options.headers).some(name => isCredential(name, authHeader))) return 'error';
+    }
+    const query = url.indexOf('?');
+    if (query !== -1) {
+        const params = new URLSearchParams(url.slice(query + 1).split('#', 1)[0]);
+        for (const name of params.keys()) if (CREDENTIAL_QUERY.test(name)) return 'error';
+    }
+    return undefined;
+}
+
+async function dispatch(url: string, options: HttpRequestOptions, init: RequestInit): Promise<Response> {
+    const transport = options.fetch ?? fetch;
+    try {
+        return await transport(url, { ...init, redirect: requestRedirectPolicy(url, options) });
+    } catch (error) {
+        // Bun includes the full URL (possibly a query key) in redirect errors.
+        // Preserve its structured code for hosts without logging the original URL.
+        if (error instanceof Error && 'code' in error && error.code === 'UnexpectedRedirect') {
+            throw Object.assign(new TypeError('Refused a redirect from the configured model endpoint'), {
+                code: 'UnexpectedRedirect',
+            });
+        }
+        throw error;
+    }
+}
 
 function redactUrl(url: string): string {
     try {
         const parsed = new URL(url);
         for (const name of [...parsed.searchParams.keys()]) {
-            if (REDACT_QUERY.test(name)) parsed.searchParams.set(name, '[redacted]');
+            if (CREDENTIAL_QUERY.test(name)) parsed.searchParams.set(name, '[redacted]');
         }
         return parsed.toString();
     } catch {
-        return url;
+        // Relative URLs can still carry credentials when used in a browser.
+        const query = url.indexOf('?');
+        return query < 0 ? url : url.slice(0, query) + '?[redacted]';
     }
 }
 
-function redactHeaders(headers: Record<string, string>): Record<string, string> {
+function redactHeaders(headers: Record<string, string>, authHeader?: string): Record<string, string> {
     const out: Record<string, string> = {};
     for (const [key, value] of Object.entries(headers)) {
-        out[key] = REDACT_HEADER.test(key) ? '[redacted]' : value;
+        out[key] = isCredential(key, authHeader) ? '[redacted]' : value;
     }
     return out;
 }
@@ -139,7 +182,6 @@ export async function httpRequest<T = unknown>(
     options: HttpRequestOptions = {},
 ): Promise<HttpResponse<T>> {
     const { method = 'GET', headers = {}, body, tapBody, timeout = 30000, signal } = options;
-    const transport = options.fetch ?? fetch;
     const isFormData = typeof FormData !== 'undefined' && body instanceof FormData;
     const outboundHeaders = isFormData
         ? stripContentType(headers)
@@ -147,6 +189,7 @@ export async function httpRequest<T = unknown>(
             'Content-Type': 'application/json',
             ...headers,
         };
+    const authHeader = options.authHeader ?? customAuthHeaders.get(headers);
     const tapId = newTapId();
     const started = Date.now();
     emitTap({
@@ -156,7 +199,7 @@ export async function httpRequest<T = unknown>(
         stream: false,
         method,
         url: redactUrl(url),
-        headers: redactHeaders(isFormData ? outboundHeaders : headers),
+        headers: redactHeaders(isFormData ? outboundHeaders : headers, authHeader),
         body: tapBody !== undefined ? tapBody : body,
     });
 
@@ -169,12 +212,11 @@ export async function httpRequest<T = unknown>(
         : controller.signal;
 
     try {
-        const response = await transport(url, {
+        const response = await dispatch(url, options, {
             method,
             headers: outboundHeaders,
             body: body === undefined ? undefined : isFormData ? body : JSON.stringify(body),
             signal: combinedSignal,
-            redirect: options.redirect ?? (url.startsWith(OPENROUTER_BASE_URL + '/') ? 'error' : undefined),
         });
 
         clearTimeout(timeoutId);
@@ -188,7 +230,7 @@ export async function httpRequest<T = unknown>(
                 stream: false,
                 method,
                 url: redactUrl(url),
-                headers: redactHeaders(headers),
+                headers: redactHeaders(headers, authHeader),
                 status: response.status,
                 durationMs: Date.now() - started,
                 error: errorText.slice(0, 2000),
@@ -204,7 +246,7 @@ export async function httpRequest<T = unknown>(
             stream: false,
             method,
             url: redactUrl(url),
-            headers: redactHeaders(headers),
+            headers: redactHeaders(headers, authHeader),
             status: response.status,
             durationMs: Date.now() - started,
             responseBody: data,
@@ -229,7 +271,7 @@ export async function httpRequest<T = unknown>(
                     stream: false,
                     method,
                     url: redactUrl(url),
-                    headers: redactHeaders(headers),
+                    headers: redactHeaders(headers, authHeader),
                     durationMs: Date.now() - started,
                     error: 'aborted',
                 });
@@ -244,7 +286,7 @@ export async function httpRequest<T = unknown>(
                 stream: false,
                 method,
                 url: redactUrl(url),
-                headers: redactHeaders(headers),
+                headers: redactHeaders(headers, authHeader),
                 durationMs: Date.now() - started,
                 error: message,
             });
@@ -258,7 +300,7 @@ export async function httpRequest<T = unknown>(
                 stream: false,
                 method,
                 url: redactUrl(url),
-                headers: redactHeaders(headers),
+                headers: redactHeaders(headers, authHeader),
                 durationMs: Date.now() - started,
                 error: error instanceof Error ? error.message : String(error),
             });
@@ -280,6 +322,7 @@ export async function* httpStream(
     options: HttpRequestOptions = {},
 ): AsyncGenerator<string, void, unknown> {
     const { method = 'POST', headers = {}, body, timeout = 120000, signal } = options;
+    const authHeader = options.authHeader ?? customAuthHeaders.get(headers);
     const tapId = newTapId();
     const started = Date.now();
     emitTap({
@@ -289,7 +332,7 @@ export async function* httpStream(
         stream: true,
         method,
         url: redactUrl(url),
-        headers: redactHeaders(headers),
+        headers: redactHeaders(headers, authHeader),
         body,
     });
 
@@ -317,7 +360,7 @@ export async function* httpStream(
         : controller.signal;
 
     try {
-        const response = await fetch(url, {
+        const response = await dispatch(url, options, {
             method,
             headers: {
                 'Content-Type': 'application/json',
@@ -325,7 +368,6 @@ export async function* httpStream(
             },
             body: body ? JSON.stringify(body) : undefined,
             signal: combinedSignal,
-            redirect: options.redirect ?? (url.startsWith(OPENROUTER_BASE_URL + '/') ? 'error' : undefined),
         });
 
         if (!response.ok) {
@@ -338,7 +380,7 @@ export async function* httpStream(
                 stream: true,
                 method,
                 url: redactUrl(url),
-                headers: redactHeaders(headers),
+                headers: redactHeaders(headers, authHeader),
                 status: response.status,
                 durationMs: Date.now() - started,
                 error: errorText.slice(0, 2000),
@@ -379,7 +421,7 @@ export async function* httpStream(
                 stream: true,
                 method,
                 url: redactUrl(url),
-                headers: redactHeaders(headers),
+                headers: redactHeaders(headers, authHeader),
                 status: response.status,
                 durationMs: Date.now() - started,
                 ...(capture ? { responseText: capture.text, responseTruncated: capture.truncated } : {}),
@@ -402,7 +444,7 @@ export async function* httpStream(
                     stream: true,
                     method,
                     url: redactUrl(url),
-                    headers: redactHeaders(headers),
+                    headers: redactHeaders(headers, authHeader),
                     durationMs: Date.now() - started,
                     error: 'aborted',
                 });
@@ -417,7 +459,7 @@ export async function* httpStream(
                 stream: true,
                 method,
                 url: redactUrl(url),
-                headers: redactHeaders(headers),
+                headers: redactHeaders(headers, authHeader),
                 durationMs: Date.now() - started,
                 error: message,
             });
@@ -431,7 +473,7 @@ export async function* httpStream(
                 stream: true,
                 method,
                 url: redactUrl(url),
-                headers: redactHeaders(headers),
+                headers: redactHeaders(headers, authHeader),
                 durationMs: Date.now() - started,
                 error: error instanceof Error ? error.message : String(error),
             });
@@ -553,5 +595,6 @@ export function buildHeaders(options: LLMClientOptions): Record<string, string> 
         Object.assign(headers, options.extraHeaders);
     }
 
+    if (options.authHeader) customAuthHeaders.set(headers, options.authHeader);
     return headers;
 }

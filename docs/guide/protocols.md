@@ -65,6 +65,10 @@ The `OpenAICompatibleClient` constructor accepts `authResolver`, an async functi
 
 ### Transport options
 
+Use the final address with the correct scheme and proxy path. The HTTP client rejects redirects, including same-host redirects, for requests with recognized credential headers, cookies or key/token query parameters. This includes streams and multipart uploads. Ollama and OpenRouter also refuse redirects on anonymous requests. Other anonymous requests keep the normal fetch behavior.
+
+For a custom gateway, set `authHeader` to the name that carries the credential. This also hides the header from the HTTP tap. When using `httpRequest` or `httpStream` directly, pass `authHeader` with hand-built or copied headers. Use `redirect: 'error'` to pin anonymous requests too. Injected fetch implementations must honor that option.
+
 Some endpoints expect the key in a different header, a query parameter on every request, or a path that does not use `/v1`. These options cover those cases without custom code:
 
 | Option | Effect |

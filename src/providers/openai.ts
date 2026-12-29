@@ -2151,6 +2151,7 @@ export class OpenAICompatibleClient extends BaseLLMClient {
                 httpRequest<unknown>(this.buildUrl(path), {
                     method: 'POST',
                     headers: { ...requestHeaders, ...headers },
+                    authHeader: this.options.authHeader,
                     body,
                     ...(tapBody !== undefined ? { tapBody } : {}),
                     timeout: options?.timeout ?? this.options.timeout ?? 30000,
