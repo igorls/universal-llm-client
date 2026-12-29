@@ -245,6 +245,10 @@ See [Deep Research](docs/guide/deep-research.md).
 
 Endpoints that speak OpenAI Chat Completions are reached with `type: 'openai'` and a `url`, with options for the key header, query parameters and base path. See [Protocols](docs/guide/protocols.md).
 
+Ollama accepts a daemon address or a hosted base such as `https://ollama.com/api`. Use the final server URL. Discovery, context checks and model pulls use the configured credentials. The client ignores an alternate host in the model metadata.
+
+Use `checkOpenRouterKey(apiKey)` to verify a key without saving it. The OpenRouter catalog is public. A failed check distinguishes a missing or rejected key from a service that did not respond as expected. Ollama and OpenRouter requests refuse HTTP redirects.
+
 ## Runtime support
 
 | Runtime | Version | Notes |

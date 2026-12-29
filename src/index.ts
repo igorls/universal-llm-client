@@ -13,6 +13,14 @@
 
 export { AIModel } from './ai-model.js';
 export {
+    normalizeOllamaBaseUrl,
+    ollamaAuthHeaders,
+    ollamaRequestOptions,
+    checkOllamaHealth,
+    ollamaModelDetails,
+} from './providers/ollama-endpoint.js';
+export { checkOpenRouterKey, OPENROUTER_BASE_URL, type OpenRouterKeyCheck } from './providers/openrouter.js';
+export {
     shouldOmitResponseFormatWire,
     inferOpenAICompatCapabilities,
     isGemmaModelId,

@@ -14,6 +14,7 @@
 import { BaseLLMClient, ASSUMED_CONTEXT_LENGTH } from '../client.js';
 import { ollamaThinkValue, resolveThinking, type OllamaThinkValue } from '../thinking.js';
 import { httpRequest, httpStream, parseNDJSON, buildHeaders } from '../http.js';
+import { normalizeOllamaBaseUrl, ollamaModelDetails } from './ollama-endpoint.js';
 import { StandardChatDecoder } from '../stream-decoder.js';
 import {
     normalizeJsonSchema,
@@ -70,6 +71,7 @@ export function ollamaThinkingSupport(url: string, headers: () => Record<string,
             answer = httpRequest<Record<string, unknown>>(`${url}/api/show`, {
                 method: 'POST',
                 headers: headers(),
+                redirect: 'error',
                 body: { model },
                 timeout: 5000,
             }).then(
@@ -108,10 +110,9 @@ export class OllamaClient extends BaseLLMClient {
     private readonly supportsThinking: OllamaThinkingSupport;
 
     constructor(options: LLMClientOptions, auditor?: Auditor) {
-        super({
-            ...options,
-            url: (options.url || 'http://localhost:11434').replace(/\/+$/, ''),
-        }, auditor);
+        const url = normalizeOllamaBaseUrl(options.url || (options.apiKey ? '' : 'http://localhost:11434'));
+        if (!url) throw new LLMProviderError('ollama', 'Invalid Ollama endpoint');
+        super({ ...options, url }, auditor);
         this.supportsThinking = ollamaThinkingSupport(this.options.url!, () => buildHeaders(this.options));
     }
 
@@ -180,6 +181,7 @@ export class OllamaClient extends BaseLLMClient {
         const response = await httpRequest<OllamaResponse>(url, {
             method: 'POST',
             headers: buildHeaders(this.options),
+            redirect: 'error',
             body,
             timeout: this.options.timeout ?? 30000,
         });
@@ -316,6 +318,7 @@ export class OllamaClient extends BaseLLMClient {
         const stream = httpStream(url, {
             method: 'POST',
             headers: buildHeaders(this.options),
+            redirect: 'error',
             body,
             timeout: streamTimeout,
             // Caller aborts + loop-guard aborts MUST reach the socket;
@@ -487,6 +490,7 @@ export class OllamaClient extends BaseLLMClient {
             {
                 method: 'POST',
                 headers: buildHeaders(this.options),
+                redirect: 'error',
                 body: {
                     model: this.options.model,
                     input: texts.length === 1 ? texts[0] : texts,
@@ -516,6 +520,7 @@ export class OllamaClient extends BaseLLMClient {
             const response = await httpRequest<{ embedding?: number[] }>(`${this.options.url}/api/embeddings`, {
                 method: 'POST',
                 headers: buildHeaders(this.options),
+                redirect: 'error',
                 body: {
                     model: this.options.model,
                     prompt,
@@ -538,6 +543,7 @@ export class OllamaClient extends BaseLLMClient {
             await httpRequest(`${this.options.url}/api/show`, {
                 method: 'POST',
                 headers: buildHeaders(this.options),
+                redirect: 'error',
                 body: { model: this.options.model },
                 timeout: 5000,
             });
@@ -569,6 +575,7 @@ export class OllamaClient extends BaseLLMClient {
             const response = await httpRequest<unknown>(url, {
                 method: 'POST',
                 headers: buildHeaders(this.options),
+                redirect: 'error',
                 body: {
                     model: options?.model ?? this.options.model,
                     state,
@@ -596,6 +603,8 @@ export class OllamaClient extends BaseLLMClient {
     async getModels(): Promise<string[]> {
         const url = `${this.options.url}/api/tags`;
         const response = await httpRequest<{ models: OllamaModelInfo[] }>(url, {
+            headers: buildHeaders(this.options),
+            redirect: 'error',
             timeout: 5000,
         });
         return response.data.models.map(m => m.name);
@@ -611,18 +620,11 @@ export class OllamaClient extends BaseLLMClient {
     }
 
     private async endpointModelInfo(modelName?: string): Promise<ModelMetadata> {
-        const url = `${this.options.url}/api/show`;
         const assumed: ModelMetadata = { contextLength: ASSUMED_CONTEXT_LENGTH, contextLengthSource: 'assumed' };
         try {
             const targetModel = modelName ?? this.options.model;
-            const response = await httpRequest<Record<string, unknown>>(url, {
-                method: 'POST',
-                body: { name: targetModel },
-                timeout: 5000,
-            });
-
-            const modelInfo = response.data['model_info'] as Record<string, unknown> | undefined;
-            if (!modelInfo) return assumed;
+            const data = await ollamaModelDetails(this.options.url, targetModel, buildHeaders(this.options));
+            const modelInfo = data.model_info ?? {};
 
             // Extract architecture-specific context length
             const arch = modelInfo['general.architecture'] as string | undefined;
@@ -634,27 +636,12 @@ export class OllamaClient extends BaseLLMClient {
                 if (ctxValue) reported = ctxValue;
             }
 
-            // Prefer the live deployment context when available. /api/show reports
-            // the trained maximum; /api/ps reports what the daemon has actually loaded.
-            try {
-                const psResponse = await httpRequest<{ models?: Array<{ name?: string; context_length?: number }> }>(
-                    `${this.options.url}/api/ps`,
-                    { timeout: 5000 },
-                );
-                const liveModel = psResponse.data.models?.find(
-                    model => model.name?.toLowerCase() === targetModel.toLowerCase(),
-                );
-                if (liveModel?.context_length && liveModel.context_length > 0) {
-                    reported = reported === undefined
-                        ? liveModel.context_length
-                        : Math.min(reported, liveModel.context_length);
-                }
-            } catch {
-                // Ignore /api/ps failures — /api/show is still a valid fallback
+            if (data.liveContextLength !== undefined) {
+                reported = Math.min(reported ?? Infinity, data.liveContextLength);
             }
 
             const paramCountRaw = modelInfo['general.parameter_count'] as number | undefined;
-            const capabilities = response.data['capabilities'];
+            const capabilities = data.capabilities;
 
             return {
                 model: targetModel,
@@ -677,15 +664,17 @@ export class OllamaClient extends BaseLLMClient {
 
     /** Ensure model is available, pull if missing */
     async ensureReady(): Promise<void> {
+        const headers = buildHeaders(this.options);
         try {
-            await this.getModelInfo();
-        } catch {
-            // Try pulling the model
-            this.debugLog(`Model not found, attempting pull: ${this.options.model}`);
+            // getModelInfo can return an assumed context on failure. Readiness
+            // needs the actual status so a denied request never triggers a pull.
+            await httpRequest(`${this.options.url}/api/show`, {
+                method: 'POST', headers, redirect: 'error', body: { model: this.options.model }, timeout: 5000,
+            });
+        } catch (error) {
+            if (!(error instanceof LLMHttpError) || error.status !== 404) throw error;
             await httpRequest(`${this.options.url}/api/pull`, {
-                method: 'POST',
-                body: { name: this.options.model },
-                timeout: 300000, // 5 min for pull
+                method: 'POST', headers, redirect: 'error', body: { model: this.options.model, stream: false }, timeout: 300000,
             });
         }
     }

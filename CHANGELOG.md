@@ -9,6 +9,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- Check OpenRouter credentials without persistence with `checkOpenRouterKey`. Use `checkOllamaHealth` to probe a local or hosted daemon.
+
 - **Exact model capabilities for OpenAI-compatible servers** — the client reads a matching model card’s capability list and accepts an optional `capabilitiesByModel` map. An unrelated model can no longer supply the context limit. Explicit settings still take precedence.
 
 - **GPT-6.3 Astra, GPT-6.1 Sol, GPT-6 Astra and GPT-6 Sol in the published OpenAI catalog** — `gpt-6.3-astra`, `gpt-6.1-sol`, `gpt-6-astra` and `gpt-6-sol` now report the published 1,050,000-token window and `completion` / `vision` / `tools` capabilities on `api.openai.com`, and send `max_completion_tokens` on strict hosted gateways. The catalog also records which models reject reasoning effort `none`: `gpt-6.3-astra`, `gpt-6.2-astra`, `gpt-6.2-sol`, `gpt-6.1-sol` and `gpt-6-astra`. A model that is not in the catalog is still treated as a plain Chat Completions model with an assumed window.
@@ -22,6 +24,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Vertex AI defaults to `v1`** — it has no `v1beta`, so the old default answered 404. `apiVersion: 'v1beta'` selects `v1beta1` there.
 
 ### Fixed
+
+- Ollama authenticates model discovery, context lookup and pulls at the configured address. Readiness no longer treats failed authentication as an available model. Ollama and OpenRouter refuse HTTP redirects.
 
 - **Gemini and Vertex AI requests follow the API** — `GoogleClient` now:
   - sends the API key in `x-goog-api-key`, never in the URL;

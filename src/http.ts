@@ -5,6 +5,7 @@
  * Works on Node 22+, Bun, Deno, and browsers.
  */
 
+import { OPENROUTER_BASE_URL } from './providers/openrouter.js';
 import type { LLMClientOptions } from './interfaces.js';
 import { LLMHttpError, LLMTimeoutError } from './errors.js';
 
@@ -14,6 +15,8 @@ import { LLMHttpError, LLMTimeoutError } from './errors.js';
 
 export interface HttpRequestOptions {
     method?: 'GET' | 'POST';
+    /** Refuse redirects when a request must stay on the configured endpoint. */
+    redirect?: 'error';
     headers?: Record<string, string>;
     body?: unknown;
     /** Optional body recorded by the HTTP tap when `body` is binary/FormData. */
@@ -171,6 +174,7 @@ export async function httpRequest<T = unknown>(
             headers: outboundHeaders,
             body: body === undefined ? undefined : isFormData ? body : JSON.stringify(body),
             signal: combinedSignal,
+            redirect: options.redirect ?? (url.startsWith(OPENROUTER_BASE_URL + '/') ? 'error' : undefined),
         });
 
         clearTimeout(timeoutId);
@@ -321,6 +325,7 @@ export async function* httpStream(
             },
             body: body ? JSON.stringify(body) : undefined,
             signal: combinedSignal,
+            redirect: options.redirect ?? (url.startsWith(OPENROUTER_BASE_URL + '/') ? 'error' : undefined),
         });
 
         if (!response.ok) {
