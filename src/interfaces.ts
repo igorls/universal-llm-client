@@ -678,6 +678,24 @@ export interface ChatOptions {
 
     /** Inference tier selection. Supported tiers and defaults are provider-specific. */
     serviceTier?: ServiceTier;
+
+    // ========================================================================
+    // Persistent Reasoning
+    // ========================================================================
+
+    /**
+     * Allow this call to run a `model:persistent` selection in persistent mode,
+     * where the model keeps working on one task for up to 24 hours. Without it
+     * the selection runs at the normal effort, so side calls that reuse the
+     * model name (titles, summaries) stay short. Only the ChatGPT backend
+     * honours it; every other provider ignores it.
+     */
+    persistentReasoning?: PersistentReasoning;
+}
+
+export interface PersistentReasoning {
+    /** When the task began (Unix ms). Its time budget counts from here, across every call of the tool loop. */
+    readonly startedAt: number;
 }
 
 // ============================================================================

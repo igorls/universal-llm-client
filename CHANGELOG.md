@@ -9,6 +9,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- **Persistent reasoning on the ChatGPT backend** — `ChatOptions.persistentReasoning: { startedAt }` lets a `model:persistent` selection work on one task for up to 24 hours. Calls without it, past that time, or on another backend run at the normal effort.
+
 - Check OpenRouter credentials without persistence with `checkOpenRouterKey`. Use `checkOllamaHealth` to probe a local or hosted daemon.
 
 - **Exact model capabilities for OpenAI-compatible servers** — the client reads a matching model card’s capability list and accepts an optional `capabilitiesByModel` map. An unrelated model can no longer supply the context limit. Explicit settings still take precedence.

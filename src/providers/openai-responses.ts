@@ -205,15 +205,39 @@ interface ResponsesUsage {
  * per entry, so reasoning effort travels as a suffix (`gpt-5.2-codex:xhigh`)
  * rather than a second config field the UI would have to grow a control for.
  */
-export function parseModelVariant(model: string): { model: string; effort?: ReasoningEffort } {
+export function parseModelVariant(model: string): {
+    model: string;
+    effort?: ReasoningEffort;
+    /** `model:persistent`: a mode, not an effort. See `ChatOptions.persistentReasoning`. */
+    persistent?: true;
+} {
     const idx = model.lastIndexOf(':');
     if (idx <= 0) return { model };
     const base = model.slice(0, idx);
     const suffix = model.slice(idx + 1).toLowerCase();
+    if (suffix === 'persistent') return { model: base, persistent: true };
     const efforts: readonly string[] = ['none', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max', 'ultra'];
     if (!efforts.includes(suffix)) return { model };
     // Ultra is a Codex orchestration preset, not a model reasoning level.
     return { model: base, effort: suffix === 'ultra' ? 'max' : (suffix as ReasoningEffort) };
+}
+
+/** The time a persistent task may take, as Codex budgets it. */
+const PERSISTENT_BUDGET_MS = 24 * 60 * 60 * 1000;
+
+/**
+ * What a persistent call is told. It goes last in the input: the time changes
+ * on every call, and anywhere earlier it would break the cached prefix.
+ */
+function persistentNote(startedAt: number, now: number): string {
+    const utc = (time: number): string => `${new Date(time).toISOString().slice(0, 19).replace('T', ' ')} UTC`;
+    return [
+        'Persistent mode is on: the user chose it so that you work longer and deliver a complete, verified result.',
+        'Treat your first satisfactory result as a starting point. Check it, look for weaknesses, and try other approaches when one stalls.',
+        'Before you end your turn, ask what you would do if the user said "keep going". If that would meaningfully improve or verify the requested result and is within its scope, do it now.',
+        'Do not add unrelated work, and stop when more work would not matter. Respect any time limit the user gave.',
+        `Current time: ${utc(now)}. Task deadline: ${utc(startedAt + PERSISTENT_BUDGET_MS)}.`,
+    ].join('\n');
 }
 
 // ============================================================================
@@ -460,8 +484,17 @@ export class ResponsesClient extends BaseLLMClient {
                 retryable: false,
             });
         }
-        const { model, effort } = parseModelVariant(this.options.model);
+        const { model, effort, persistent } = parseModelVariant(this.options.model);
         const { input, instructions } = this.toInput(messages);
+        const now = Date.now();
+        const persistentStart =
+            persistent && isChatGPTCodex(this.responsesOptions.url) ? options?.persistentReasoning?.startedAt : undefined;
+        // Past its budget the task goes on at the normal effort, which brings it to an end.
+        const runsPersistent = persistentStart !== undefined && now < persistentStart + PERSISTENT_BUDGET_MS;
+        if (runsPersistent) {
+            const text = persistentNote(persistentStart, now);
+            input.push({ type: 'message', role: 'developer', content: [{ type: 'input_text', text }] });
+        }
 
         let resolvedEffort: ReasoningEffort = effort ?? this.responsesOptions.reasoningEffort ?? 'medium';
         const thinking = resolveThinking(options?.thinking, this.options.thinking);
@@ -515,7 +548,11 @@ export class ResponsesClient extends BaseLLMClient {
         const tier = options?.serviceTier ?? this.responsesOptions.serviceTier;
         if (tier) body['service_tier'] = tier === 'standard' ? 'default' : tier;
 
-        if (resolvedEffort !== 'none') {
+        if (runsPersistent) {
+            // The ChatGPT backend's name for it, as Codex sends it. The public
+            // API has another shape (`reasoning.experimental.persistent`).
+            body['reasoning'] = { effort: 'disabled', summary: this.responsesOptions.reasoningSummary ?? 'auto' };
+        } else if (resolvedEffort !== 'none') {
             body['reasoning'] = {
                 effort: resolvedEffort === 'ultra' ? 'max' : resolvedEffort,
                 summary: this.responsesOptions.reasoningSummary ?? 'auto',

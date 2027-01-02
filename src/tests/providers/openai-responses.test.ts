@@ -8,11 +8,11 @@
  */
 
 import { describe, test, expect, mock, beforeEach, afterEach } from 'bun:test';
-import { ResponsesClient, parseModelVariant } from '../../providers/openai-responses.js';
+import { ResponsesClient, parseModelVariant, type ResponsesClientOptions } from '../../providers/openai-responses.js';
 import { OpenAICompatibleClient } from '../../providers/openai.js';
 import { AIModelApiType } from '../../interfaces.js';
 import { LLMHttpError, LLMProviderError, classifyFailure } from '../../errors.js';
-import type { LLMChatMessage, LLMToolDefinition } from '../../interfaces.js';
+import type { ChatOptions, LLMChatMessage, LLMToolDefinition } from '../../interfaces.js';
 import type { DecodedEvent } from '../../stream-decoder.js';
 
 // ============================================================================
@@ -356,6 +356,38 @@ describe('ResponsesClient', () => {
                 expect(cap.body['model']).toBe('gpt-6-astra');
                 expect(cap.body['reasoning']).toMatchObject({ effort: 'max' });
             }
+        });
+
+        test('a persistent selection runs for hours only on the call that allows it', async () => {
+            const startedAt = Date.now() - 3_600_000;
+            const send = async (options: ChatOptions, client: Partial<ResponsesClientOptions> = {}) => {
+                const cap = mockSSE(TEXT_STREAM);
+                await createClient({ model: 'gpt-6.3-astra:persistent', ...client }).chat(
+                    [{ role: 'user', content: 'hi' }],
+                    options,
+                );
+                expect(cap.body['model']).toBe('gpt-6.3-astra');
+                return cap.body as { reasoning: { effort: string }; input: { role: string; content: { text: string }[] }[] };
+            };
+
+            // The persistent mode wins over a thinking default set elsewhere.
+            const persistent = await send({ persistentReasoning: { startedAt }, thinking: 'high' });
+            expect(persistent.reasoning.effort).toBe('disabled');
+            const note = persistent.input.at(-1)!;
+            expect(note.role).toBe('developer');
+            const deadline = new Date(startedAt + 86_400_000).toISOString().slice(0, 19).replace('T', ' ');
+            expect(note.content[0]!.text).toContain(`Task deadline: ${deadline} UTC.`);
+
+            // A title, a finished budget, and a backend without the mode all run at a normal effort.
+            for (const body of [
+                await send({}),
+                await send({ persistentReasoning: { startedAt: startedAt - 86_400_000 } }),
+                await send({ persistentReasoning: { startedAt } }, { url: 'https://api.openai.com/v1' }),
+            ]) {
+                expect(body.reasoning.effort).toBe('medium');
+                expect(body.input.at(-1)!.role).toBe('user');
+            }
+            expect((await send({ thinking: 'low' })).reasoning.effort).toBe('low');
         });
 
         test('parses an effort suffix', () => {

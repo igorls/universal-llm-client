@@ -91,6 +91,7 @@ export {
     type OutputOptions,
     // Thinking / reasoning
     type ThinkingLevel,
+    type PersistentReasoning,
     // Deep Research (Gemini)
     type DeepResearchOptions,
     type DeepResearchResult,
